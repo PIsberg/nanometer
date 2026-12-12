@@ -14,5 +14,5 @@ application {
 dependencies {
     api(project(":nanometer-api"))
 
-    testImplementation("se.deversity.async-test-lib:async-test-lib:1.14.0")
+    testImplementation("se.deversity.async-test-lib:async-test-lib:1.15.2")
 }
