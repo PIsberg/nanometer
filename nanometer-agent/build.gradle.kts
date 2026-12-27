@@ -2,9 +2,11 @@ plugins {
     `java-library`
 }
 
+val versions: Map<String, String> by rootProject.extra
+
 dependencies {
     api(project(":nanometer-model"))
     api(project(":nanometer-core"))
-    api("net.bytebuddy:byte-buddy:1.14.12")
-    api("net.bytebuddy:byte-buddy-agent:1.14.12")
+    api("net.bytebuddy:byte-buddy:${versions.getValue("bytebuddy.version")}")
+    api("net.bytebuddy:byte-buddy-agent:${versions.getValue("bytebuddy.version")}")
 }
