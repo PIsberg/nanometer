@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>⚡ Nanometer: Embedded APM, Flamegraphs & SQL Analytics</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #070b14; color: #f1f5f9; margin: 0; padding: 18px; }
+        header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 14px; }
+        h1 { margin: 0; font-size: 20px; color: #38bdf8; display: flex; align-items: center; gap: 8px; }
+        .header-controls { display: flex; align-items: center; gap: 12px; }
+        .badge { background: #0284c7; color: white; padding: 4px 10px; border-radius: 9999px; font-size: 11px; font-weight: bold; }
+        
+        /* Tabs */
+        .nav-tabs { display: flex; gap: 8px; margin-bottom: 14px; border-bottom: 1px solid #1e293b; padding-bottom: 8px; }
+        .tab-btn { background: #0f172a; border: 1px solid #1e293b; color: #94a3b8; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
+        .tab-btn.active { background: #0284c7; color: white; border-color: #0284c7; }
+
+        /* Toolbar */
+        .toolbar { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+        .tool-group { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #94a3b8; }
+        select, input[type="text"], textarea, button { background: #1e293b; border: 1px solid #334155; color: #f8fafc; border-radius: 6px; padding: 5px 10px; font-size: 12px; outline: none; }
+        button { cursor: pointer; font-weight: 600; background: #0284c7; border-color: #0284c7; }
+        button:hover { opacity: 0.9; }
+        button.secondary { background: #334155; border-color: #475569; }
+        
+        /* KPIs */
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 14px; }
+        .kpi-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 12px; }
+        .kpi-title { font-size: 10px; text-transform: uppercase; color: #94a3b8; font-weight: 600; margin-bottom: 4px; }
+        .kpi-val { font-size: 18px; font-weight: 700; color: #38bdf8; }
+        .kpi-sub { font-size: 11px; color: #64748b; margin-top: 4px; }
+        .progress-bar { width: 100%; height: 5px; background: #1e293b; border-radius: 3px; margin-top: 6px; overflow: hidden; }
+        .progress-fill { height: 100%; background: #38bdf8; width: 0%; transition: width 0.3s ease; }
+        .progress-fill.warn { background: #f59e0b; }
+        .progress-fill.danger { background: #ef4444; }
+
+        /* Grids */
+        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+        @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+        
+        .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 14px; box-shadow: 0 4px 10px rgba(0,0,0,0.3); }
+        .card h2 { font-size: 14px; margin-top: 0; color: #cbd5e1; border-bottom: 1px solid #1e293b; padding-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+        
+        #canvas-container { position: relative; width: 100%; height: 420px; background: #020617; border-radius: 6px; overflow: hidden; border: 1px solid #1e293b; }
+        canvas#topology-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+        .canvas-overlay { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; }
+        .canvas-overlay button { padding: 4px 8px; font-size: 11px; }
+
+        table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12px; }
+        th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid #1e293b; }
+        th { color: #94a3b8; font-weight: 600; position: sticky; top: 0; background: #0f172a; }
+        .err { color: #f87171; font-weight: bold; }
+        .chart-box { position: relative; height: 220px; width: 100%; }
+        .chart-box canvas { width: 100%; height: 100%; display: block; }
+
+        /* Flamegraph & SQL View */
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        .flame-row { display: flex; flex-direction: column; gap: 4px; padding: 10px; background: #020617; border-radius: 6px; max-height: 400px; overflow-y: auto; }
+        .flame-bar { background: linear-gradient(90deg, #f59e0b, #ef4444); color: #000; font-weight: bold; font-size: 10px; padding: 4px 8px; border-radius: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 2px; }
+    </style>
+</head>
+<body>
+    <header>
+        <div>
+            <h1>⚡ Nanometer Embedded APM</h1>
+            <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">Zero-Boilerplate Runtime Observability, Flamegraphs & Automated RCA</div>
+        </div>
+        <div class="header-controls">
+            <span class="badge" id="live-indicator">CONNECTING</span>
+        </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <div class="nav-tabs">
+        <button class="tab-btn active" onclick="switchTab('tab-topology')">🌐 Topology & Metrics</button>
+        <button class="tab-btn" onclick="switchTab('tab-flamegraph')">🔥 Flamegraphs</button>
+        <button class="tab-btn" onclick="switchTab('tab-rca')">🚨 Anomaly & Root Cause Analysis</button>
+        <button class="tab-btn" onclick="switchTab('tab-sql')">💾 SQLite SQL Console</button>
+        <button class="tab-btn" onclick="switchTab('tab-sampling')">⚙️ Runtime Control</button>
+    </div>
+
+    <!-- TAB 1: TOPOLOGY & TELEMETRY -->
+    <div id="tab-topology" class="tab-content active">
+        <div class="toolbar">
+            <div class="tool-group">
+                <span><strong>Round:</strong></span>
+                <select id="round-select" onchange="onRoundChange()"><option value="live">🔴 Live Telemetry</option></select>
+                <button onclick="captureRoundSnapshot()">📸 Snapshot Round</button>
+                <button class="secondary" onclick="clearRoundData()">🔄 Reset</button>
+            </div>
+            <div class="tool-group">
+                <span><strong>Filter:</strong></span>
+                <input type="text" id="node-search" placeholder="Search method..." oninput="onFilterChange()" style="width:140px">
+                <label><input type="checkbox" id="errors-only" onchange="onFilterChange()"> Errors Only</label>
+                <label><input type="checkbox" id="cluster-pkg" onchange="onClusterToggle()"> Group by Package</label>
+            </div>
+        </div>
+
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-title">Process CPU</div>
+                <div class="kpi-val" id="kpi-cpu-proc">0.0%</div>
+                <div class="progress-bar"><div class="progress-fill" id="kpi-cpu-proc-fill"></div></div>
+                <div class="kpi-sub" id="kpi-cpu-sys">System CPU: 0.0%</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-title">JVM Heap Memory</div>
+                <div class="kpi-val" id="kpi-heap-used">0 MB</div>
+                <div class="progress-bar"><div class="progress-fill" id="kpi-heap-fill"></div></div>
+                <div class="kpi-sub" id="kpi-heap-max">Max: 0 MB</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-title">Non-Heap Memory</div>
+                <div class="kpi-val" id="kpi-non-heap">0 MB</div>
+                <div class="kpi-sub">Metaspace / Native</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-title">Active Threads</div>
+                <div class="kpi-val" id="kpi-threads">0</div>
+                <div class="kpi-sub" id="kpi-procs">0 Processors</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-title">Runtime Uptime</div>
+                <div class="kpi-val" id="kpi-uptime">0s</div>
+                <div class="kpi-sub" id="kpi-nodes-count">0 Nodes, 0 Edges</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-title">Spans Dropped</div>
+                <div class="kpi-val" id="kpi-dropped">0</div>
+                <div class="kpi-sub" id="kpi-buffer">0 waiting</div>
+            </div>
+        </div>
+
+        <div class="grid-2">
+            <div class="card">
+                <h2>
+                    <span>🌐 Method Topology DAG & Failure Paths</span>
+                    <small style="font-size:11px;color:#64748b" id="cluster-label">Auto-Discovered Hierarchy</small>
+                </h2>
+                <div id="canvas-container">
+                    <canvas id="topology-canvas"></canvas>
+                    <div class="canvas-overlay">
+                        <button class="secondary" onclick="zoomIn()">➕</button>
+                        <button class="secondary" onclick="zoomOut()">➖</button>
+                        <button class="secondary" onclick="resetZoom()">Fit</button>
+                    </div>
+                </div>
+            </div>
+            <div class="card">
+                <h2>
+                    <span>📈 System CPU & Heap Memory Trend</span>
+                    <small style="font-size:11px;color:#64748b">Last 60 samples</small>
+                </h2>
+                <div class="chart-box">
+                    <canvas id="system-chart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <div class="grid-2">
+            <div class="card">
+                <h2><span>📊 Top Slowest Methods (p95 Latency)</span></h2>
+                <div class="chart-box"><canvas id="latency-chart"></canvas></div>
+            </div>
+            <div class="card">
+                <h2><span>📋 Method Telemetry Grid</span></h2>
+                <div style="max-height: 220px; overflow-y: auto;">
+                    <table id="methods-table"><thead><tr><th>Method</th><th>Calls</th><th>Errors</th><th>p95</th><th>Avg</th></tr></thead><tbody></tbody></table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB 2: FLAMEGRAPHS -->
+    <div id="tab-flamegraph" class="tab-content">
+        <div class="card">
+            <h2>
+                <span>🔥 Execution Call-Tree Flamegraph</span>
+                <button onclick="fetchFlamegraph()">🔄 Refresh Tree</button>
+            </h2>
+            <div class="flame-row" id="flamegraph-container">
+                <div style="color:#64748b;padding:20px;text-align:center">Click 'Refresh Tree' to pull active stack frame profiles...</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB 3: ANOMALY & ROOT CAUSE ANALYSIS -->
+    <div id="tab-rca" class="tab-content">
+        <div class="grid-2">
+            <div class="card">
+                <h2><span>🚨 Automated Root Cause Explainer</span></h2>
+                <div id="rca-output" style="font-size:13px;line-height:1.6;color:#cbd5e1">Loading diagnosis...</div>
+            </div>
+            <div class="card">
+                <h2><span>📈 Outliers and Failures</span></h2>
+                <div style="max-height:300px;overflow-y:auto">
+                    <table id="anomalies-table">
+                        <thead><tr><th>Method</th><th>Duration</th><th>Mean</th><th>Reported for</th></tr></thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB 4: SQL ANALYTICS CONSOLE -->
+    <div id="tab-sql" class="tab-content">
+        <div class="card">
+            <h2><span>💾 SQLite Embedded Analytics Console</span></h2>
+            <div style="margin-bottom:10px">
+                <textarea id="sql-input" style="width:100%;height:70px;font-family:monospace"></textarea>
+            </div>
+            <div style="display:flex;gap:10px;margin-bottom:14px">
+                <button onclick="runSql()">▶ Execute Query</button>
+                <button class="secondary" onclick="setQueryTemplate('slowest')">Top Slowest</button>
+                <button class="secondary" onclick="setQueryTemplate('exceptions')">Exception Breakdown</button>
+                <button class="secondary" onclick="setQueryTemplate('timeline')">Timeline</button>
+                <span id="sql-timing" style="font-size:12px;color:#64748b;align-self:center"></span>
+            </div>
+            <div style="max-height:280px;overflow-y:auto">
+                <table id="sql-results-table"><thead></thead><tbody></tbody></table>
+            </div>
+        </div>
+    </div>
+
+    <!-- TAB 5: RUNTIME CONTROL -->
+    <div id="tab-sampling" class="tab-content">
+        <div class="card">
+            <h2><span>⚙️ Dynamic Sampling & Package Filters</span></h2>
+            <div style="display:flex;flex-direction:column;gap:14px;max-width:500px">
+                <div>
+                    <label for="sample-rate-slider"><strong>Sample Rate:</strong> <span id="sample-rate-val">100%</span></label>
+                    <input type="range" id="sample-rate-slider" min="0" max="1" step="0.05" value="1.0" oninput="onSampleRateInput(this.value)" onchange="sendControl('rate=' + this.value)" style="width:100%">
+                </div>
+                <div>
+                    <label><input type="checkbox" id="tail-sampling-toggle" checked onchange="sendControl('tail=' + this.checked)"> <strong>Adaptive Tail Sampling</strong> (Keep 100% of errors & slow traces)</label>
+                </div>
+                <div>
+                    <label for="package-filter"><strong>Record only these packages</strong> (comma separated; empty records everything instrumented)</label>
+                    <input type="text" id="package-filter" placeholder="com.example.order, com.example.payment" onchange="sendControl('packages=' + encodeURIComponent(this.value))" style="width:100%">
+                </div>
+                <div id="control-status" style="font-size:12px;color:#64748b"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Every API call carries the token this page was opened with.
+        const token = new URLSearchParams(location.search).get('token') || '';
+        function api(path, options = {}) {
+            return fetch(path, { ...options, headers: { 'X-Nanometer-Token': token } });
+        }
+
+        // Class names, exception names and query results reach the page as data, never as markup.
+        const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        function esc(value) {
+            return String(value).replace(/[&<>"']/g, c => ESCAPES[c]);
+        }
+
+        function switchTab(tabId) {
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+            document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+            document.getElementById(tabId).classList.add('active');
+            event.target.classList.add('active');
+            if (tabId === 'tab-flamegraph') fetchFlamegraph();
+            if (tabId === 'tab-rca') fetchRca();
+            if (tabId === 'tab-sampling') fetchControl();
+        }
+
+        // Filled in by the server from MetricQueryService, next to the schema they query.
+        const QUERIES = {{QUERIES}};
+        document.getElementById('sql-input').value = QUERIES.slowest;
+
+        async function runSql() {
+            const query = document.getElementById('sql-input').value;
+            const thead = document.querySelector('#sql-results-table thead');
+            const tbody = document.querySelector('#sql-results-table tbody');
+            const res = await api('/api/sql', { method: 'POST', body: query });
+            const data = await res.json();
+            if (data.error) {
+                thead.innerHTML = '';
+                tbody.innerHTML = `<tr><td style="color:#ef4444">${esc(data.error)}</td></tr>`;
+                return;
+            }
+            thead.innerHTML = `<tr>${data.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>`;
+            tbody.innerHTML = data.rows.map(r => `<tr>${r.map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('');
+            document.getElementById('sql-timing').innerText = `Executed in ${data.executionTimeMs} ms (${data.rows.length} rows)`;
+        }
+
+        function setQueryTemplate(name) {
+            document.getElementById('sql-input').value = QUERIES[name];
+            runSql();
+        }
+
+        async function fetchRca() {
+            const { findings } = await (await api('/api/rca')).json();
+            document.getElementById('rca-output').innerHTML = findings.length === 0
+                ? 'No runtime exceptions or failure cascades detected.'
+                : findings.map(f => `
+                    <div style="margin-bottom:12px">
+                        <strong>${esc(f.component)}</strong> threw <span class="err">${esc(f.exception)}</span> ${f.errors} times<br>
+                        <small style="color:#94a3b8">${esc(f.blastRadius)}</small><br>
+                        ${esc(f.suggestedFix)}
+                    </div>`).join('');
+
+            const anomalies = await (await api('/api/anomalies')).json();
+            document.querySelector('#anomalies-table tbody').innerHTML = anomalies.reverse().map(a => `
+                <tr>
+                    <td>${esc(a.methodKey)}</td>
+                    <td>${a.observedMs.toFixed(2)} ms</td>
+                    <td>${a.meanMs.toFixed(2)} ms</td>
+                    <td class="err">${a.exception !== 'NONE' ? esc(a.exception) : '+' + a.sigma.toFixed(1) + 'σ'}</td>
+                </tr>
+            `).join('');
+        }
+
+        async function fetchFlamegraph() {
+            const tree = await (await api('/api/flamegraph')).json();
+            const container = document.getElementById('flamegraph-container');
+            container.innerHTML = '';
+            if (!tree.children) {
+                container.innerText = 'No call has taken 50 ms or longer yet.';
+                return;
+            }
+            // Position and width are the share of all profiled time, so a frame sits under its caller.
+            function renderNode(node, depth, left) {
+                const share = node.value / tree.value;
+                if (node !== tree) {
+                    const div = document.createElement('div');
+                    div.className = 'flame-bar';
+                    div.style.marginLeft = (left * 100) + '%';
+                    div.style.width = Math.max(0.5, share * 100) + '%';
+                    div.innerText = `${node.name} (${(node.value / 1e6).toFixed(1)} ms)`;
+                    div.title = div.innerText;
+                    container.appendChild(div);
+                }
+                let childLeft = left;
+                (node.children || []).sort((a, b) => b.value - a.value).forEach(c => {
+                    renderNode(c, depth + 1, childLeft);
+                    childLeft += c.value / tree.value;
+                });
+            }
+            renderNode(tree, 0, 0);
+        }
+
+        function showControl(state) {
+            const percent = Math.round(state.sampleRate * 100) + '%';
+            document.getElementById('sample-rate-val').innerText = percent;
+            document.getElementById('sample-rate-slider').value = state.sampleRate;
+            document.getElementById('tail-sampling-toggle').checked = state.tailSampling;
+            document.getElementById('package-filter').value = state.packages.join(', ');
+        }
+        async function fetchControl() {
+            showControl(await (await api('/api/control')).json());
+        }
+        async function sendControl(body) {
+            const res = await api('/api/control', { method: 'POST', body });
+            const state = await res.json();
+            document.getElementById('control-status').innerText = res.ok ? 'Applied' : state.error;
+            if (res.ok) showControl(state);
+        }
+        function onSampleRateInput(value) {
+            document.getElementById('sample-rate-val').innerText = Math.round(value * 100) + '%';
+        }
+
+        // Topology and charts
+        const roundsHistory = new Map();
+        let currentRound = 'live';
+        let roundCounter = 1;
+        const maxHistory = 60;
+        const timeLabels = [], cpuData = [], heapData = [];
+        let zoom = 1.0, panX = 0, panY = 0, isDragging = false, dragStartX = 0, dragStartY = 0, groupByPackage = false;
+
+        /** Clears a chart canvas at its displayed size; null while its tab is hidden. */
+        function chartSurface(id) {
+            const el = document.getElementById(id);
+            const w = el.clientWidth, h = el.clientHeight;
+            if (!w || !h) return null;
+            el.width = w; el.height = h;
+            const g = el.getContext('2d');
+            g.font = '10px sans-serif';
+            return { g, w, h };
+        }
+
+        /** One panel per measure, each with its own scale: percent and megabytes share no axis. */
+        function drawTrend() {
+            const surface = chartSurface('system-chart');
+            if (!surface) return;
+            const { g, w, h } = surface;
+            const panels = [
+                { label: 'Process CPU', unit: '%', data: cpuData, color: '#38bdf8', max: 100 },
+                { label: 'Heap used', unit: ' MB', data: heapData, color: '#a855f7', max: Math.max(1, ...heapData) * 1.1 }
+            ];
+            const height = (h - 14) / panels.length;
+            panels.forEach((p, i) => {
+                const top = i * height + 16, bottom = (i + 1) * height - 6;
+                g.strokeStyle = '#1e293b'; g.lineWidth = 1;
+                g.beginPath(); g.moveTo(0, bottom); g.lineTo(w, bottom); g.stroke();
+                const latest = p.data.length ? p.data[p.data.length - 1].toFixed(p.unit === '%' ? 1 : 0) + p.unit : '';
+                g.fillStyle = '#94a3b8'; g.textAlign = 'left'; g.fillText(p.label, 0, top - 6);
+                g.fillStyle = p.color; g.textAlign = 'right'; g.fillText(latest, w, top - 6);
+                g.strokeStyle = p.color; g.lineWidth = 2; g.beginPath();
+                p.data.forEach((v, k) => {
+                    const x = w * k / Math.max(1, maxHistory - 1), y = bottom - (bottom - top) * Math.min(1, v / p.max);
+                    k === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+                });
+                g.stroke();
+            });
+            g.fillStyle = '#64748b';
+            g.textAlign = 'left'; g.fillText(timeLabels[0] || '', 0, h - 2);
+        }
+
+        /** Slowest methods by p95, with the average as a second, thinner bar. */
+        function drawLatency(methods) {
+            const surface = chartSurface('latency-chart');
+            if (!surface || methods.length === 0) return;
+            const { g, w, h } = surface;
+            const labelWidth = Math.min(150, w * 0.35), row = Math.min(26, (h - 14) / methods.length);
+            const scale = (w - labelWidth - 60) / Math.max(0.001, ...methods.map(m => m.p95));
+            methods.forEach((m, i) => {
+                const y = 14 + i * row;
+                g.fillStyle = '#cbd5e1'; g.textAlign = 'right';
+                g.fillText(m.label.length > 24 ? m.label.slice(0, 23) + '…' : m.label, labelWidth - 6, y + row * 0.55);
+                g.fillStyle = '#38bdf8'; g.fillRect(labelWidth, y, Math.max(1, m.p95 * scale), row * 0.45);
+                g.fillStyle = '#a855f7'; g.fillRect(labelWidth, y + row * 0.5, Math.max(1, m.avg * scale), row * 0.22);
+                g.fillStyle = '#94a3b8'; g.textAlign = 'left';
+                g.fillText(m.p95.toFixed(1) + ' ms', labelWidth + m.p95 * scale + 4, y + row * 0.4);
+            });
+            g.fillStyle = '#38bdf8'; g.textAlign = 'left'; g.fillText('■ p95', labelWidth, 9);
+            g.fillStyle = '#a855f7'; g.fillText('■ average', labelWidth + 40, 9);
+        }
+
+        const canvas = document.getElementById('topology-canvas');
+        const ctx = canvas.getContext('2d');
+        let rawNodes = [], rawEdges = [], displayNodes = [], displayEdges = [];
+
+        function resizeCanvas() {
+            const rect = canvas.parentElement.getBoundingClientRect();
+            canvas.width = rect.width;
+            canvas.height = rect.height;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        canvas.addEventListener('mousedown', e => {
+            isDragging = true;
+            dragStartX = e.clientX - panX;
+            dragStartY = e.clientY - panY;
+        });
+        window.addEventListener('mousemove', e => { if (isDragging) { panX = e.clientX - dragStartX; panY = e.clientY - dragStartY; } });
+        window.addEventListener('mouseup', () => isDragging = false);
+        canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = Math.max(0.2, Math.min(4.0, zoom * (e.deltaY < 0 ? 1.1 : 0.9))); });
+        function zoomIn() { zoom = Math.min(4.0, zoom * 1.2); }
+        function zoomOut() { zoom = Math.max(0.2, zoom * 0.8); }
+        function resetZoom() { zoom = 1.0; panX = 0; panY = 0; }
+
+        function onClusterToggle() {
+            groupByPackage = document.getElementById('cluster-pkg').checked;
+            document.getElementById('cluster-label').innerText = groupByPackage ? 'Grouped by Package Clusters' : 'Auto-Discovered Hierarchy';
+            filterAndLayoutNodes();
+        }
+        function onFilterChange() { filterAndLayoutNodes(); }
+
+        function filterAndLayoutNodes() {
+            const search = document.getElementById('node-search').value.toLowerCase();
+            const errOnly = document.getElementById('errors-only').checked;
+
+            let filtered = rawNodes.filter(n => {
+                if (search && !n.id.toLowerCase().includes(search) && !n.label.toLowerCase().includes(search)) return false;
+                if (errOnly && n.errors === 0 && !n.isException) return false;
+                return true;
+            });
+
+            // Which displayed node each method belongs to: itself, or its package when grouped.
+            const shownAs = new Map(filtered.map(n => [n.id, n.id]));
+            if (groupByPackage) {
+                const groups = new Map();
+                filtered.forEach(n => {
+                    const pkg = packageOf(n);
+                    shownAs.set(n.id, pkg);
+                    if (!groups.has(pkg)) {
+                        groups.set(pkg, { id: pkg, label: pkg, calls: 0, errors: 0, p95: 0, avg: 0, isException: n.isException });
+                    }
+                    const g = groups.get(pkg);
+                    g.avg = (g.avg * g.calls + n.avg * n.calls) / Math.max(1, g.calls + n.calls);
+                    g.calls += n.calls; g.errors += n.errors; g.p95 = Math.max(g.p95, n.p95);
+                });
+                filtered = Array.from(groups.values());
+            }
+
+            const existingMap = new Map(displayNodes.map(n => [n.id, n]));
+            const cx = canvas.width / 2, cy = canvas.height / 2;
+            const radius = Math.min(canvas.width, canvas.height) * 0.38;
+
+            displayNodes = filtered.map((n, i) => {
+                const prev = existingMap.get(n.id);
+                const angle = (i / Math.max(1, filtered.length)) * Math.PI * 2;
+                return {
+                    ...n,
+                    x: prev ? prev.x : cx + Math.cos(angle) * radius,
+                    y: prev ? prev.y : cy + Math.sin(angle) * radius,
+                    radius: groupByPackage ? 24 : 16
+                };
+            });
+
+            const merged = new Map();
+            rawEdges.forEach(e => {
+                const source = shownAs.get(e.source), target = shownAs.get(e.target);
+                if (!source || !target || (groupByPackage && source === target)) return;
+                const key = source + ' ' + target;
+                const edge = merged.get(key) || { source, target, calls: 0, errors: 0 };
+                edge.calls += e.calls; edge.errors += e.errors;
+                merged.set(key, edge);
+            });
+            displayEdges = Array.from(merged.values());
+        }
+
+        /** Node ids are package.Class.method, so a package is what is left without the last two. */
+        function packageOf(n) {
+            if (n.isException) return 'Exceptions';
+            const parts = n.id.split('.');
+            return parts.slice(0, -2).join('.') || parts[0];
+        }
+
+        function renderCanvas() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.save();
+            ctx.translate(panX, panY);
+            ctx.scale(zoom, zoom);
+
+            if (displayNodes.length === 0) {
+                ctx.fillStyle = '#64748b'; ctx.font = '13px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('No method nodes match current filters...', (canvas.width / 2 - panX) / zoom, (canvas.height / 2 - panY) / zoom);
+                ctx.restore();
+                requestAnimationFrame(renderCanvas);
+                return;
+            }
+
+            const map = new Map(displayNodes.map(n => [n.id, n]));
+            displayEdges.forEach(e => {
+                const src = map.get(e.source), tgt = map.get(e.target);
+                if (!src || !tgt) return;
+                ctx.beginPath(); ctx.moveTo(src.x, src.y); ctx.lineTo(tgt.x, tgt.y);
+                ctx.strokeStyle = e.errors > 0 ? '#ef4444' : '#0284c7';
+                ctx.lineWidth = Math.min(5, Math.max(1.5, Math.log10(e.calls + 1)));
+                ctx.stroke();
+            });
+
+            displayNodes.forEach(n => {
+                const isErr = n.isException || n.errors > 0;
+                ctx.beginPath(); ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
+                ctx.fillStyle = isErr ? '#ef4444' : (n.p95 > 25 ? '#f59e0b' : '#0284c7');
+                ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+                ctx.fillStyle = '#f8fafc'; ctx.font = (n.radius > 18 ? '12px' : '10px') + ' sans-serif';
+                ctx.textAlign = 'center'; ctx.fillText(n.label, n.x, n.y - n.radius - 6);
+            });
+
+            ctx.restore();
+            requestAnimationFrame(renderCanvas);
+        }
+        renderCanvas();
+
+        function captureRoundSnapshot() {
+            const name = 'Round ' + roundCounter++;
+            const snapshot = { nodes: JSON.parse(JSON.stringify(rawNodes)), edges: JSON.parse(JSON.stringify(rawEdges)), timestamp: new Date().toLocaleTimeString() };
+            roundsHistory.set(name, snapshot);
+            const select = document.getElementById('round-select');
+            const opt = document.createElement('option');
+            opt.value = name; opt.innerText = '📷 ' + name + ' (' + snapshot.timestamp + ')';
+            select.appendChild(opt); select.value = name;
+        }
+
+        function onRoundChange() {
+            const val = document.getElementById('round-select').value;
+            currentRound = val;
+            if (val !== 'live') {
+                const snap = roundsHistory.get(val);
+                if (snap) { rawNodes = snap.nodes; rawEdges = snap.edges; filterAndLayoutNodes(); updateTablesAndCharts(rawNodes); }
+            }
+        }
+
+        // Clears what the server has aggregated. Emptying only the page lasted until the next poll.
+        async function clearRoundData() {
+            await sendControl('reset=true');
+            document.getElementById('round-select').value = currentRound = 'live';
+            pollTelemetry();
+        }
+
+        function updateTablesAndCharts(nodesList) {
+            const mBody = document.querySelector('#methods-table tbody');
+            const sortedNodes = [...nodesList].sort((a, b) => b.calls - a.calls);
+            mBody.innerHTML = sortedNodes.map(n => `
+                <tr>
+                    <td><strong>${esc(n.label)}</strong><br><small style="color:#64748b">${esc(n.id)}</small></td>
+                    <td>${n.calls}</td>
+                    <td class="${n.errors > 0 ? 'err' : ''}">${n.errors}</td>
+                    <td>${n.p95.toFixed(2)} ms</td>
+                    <td>${n.avg.toFixed(2)} ms</td>
+                </tr>
+            `).join('');
+            drawLatency(nodesList.filter(n => !n.isException).sort((a, b) => b.p95 - a.p95).slice(0, 8));
+        }
+
+        function showConnection(connected) {
+            const badge = document.getElementById('live-indicator');
+            badge.innerText = connected ? 'LIVE' : 'DISCONNECTED';
+            badge.style.background = connected ? '#0284c7' : '#b91c1c';
+        }
+
+        async function pollTelemetry() {
+            if (currentRound !== 'live') return;
+            try {
+                const [data, system] = await Promise.all(
+                    ['/api/graph', '/api/system'].map(async path => (await api(path)).json()));
+                showConnection(true);
+                document.getElementById('kpi-dropped').innerText = system.nanometer.droppedEvents;
+                document.getElementById('kpi-buffer').innerText = system.nanometer.bufferDepth + ' waiting';
+                if (data.system) {
+                    const s = data.system;
+                    document.getElementById('kpi-cpu-proc').innerText = s.processCpu.toFixed(1) + '%';
+                    document.getElementById('kpi-cpu-sys').innerText = 'System CPU: ' + s.systemCpu.toFixed(1) + '%';
+                    document.getElementById('kpi-cpu-proc-fill').style.width = Math.min(100, s.processCpu) + '%';
+                    document.getElementById('kpi-heap-used').innerText = s.heapUsedMb + ' MB';
+                    document.getElementById('kpi-heap-max').innerText = 'Max: ' + s.heapMaxMb + ' MB';
+                    const heapPct = s.heapMaxMb > 0 ? (s.heapUsedMb / s.heapMaxMb) * 100 : 0;
+                    document.getElementById('kpi-heap-fill').style.width = Math.min(100, heapPct) + '%';
+                    document.getElementById('kpi-non-heap').innerText = s.nonHeapUsedMb + ' MB';
+                    document.getElementById('kpi-threads').innerText = s.threadCount;
+                    document.getElementById('kpi-procs').innerText = s.processors + ' Cores';
+                    const secs = Math.floor(s.uptimeMs / 1000);
+                    document.getElementById('kpi-uptime').innerText = secs + 's';
+                    timeLabels.push(new Date().toLocaleTimeString().split(' ')[0]);
+                    cpuData.push(s.processCpu);
+                    heapData.push(s.heapUsedMb);
+                    if (timeLabels.length > maxHistory) { timeLabels.shift(); cpuData.shift(); heapData.shift(); }
+                    drawTrend();
+                }
+                rawNodes = data.nodes || [];
+                rawEdges = data.edges || [];
+                document.getElementById('kpi-nodes-count').innerText = rawNodes.length + ' Nodes, ' + rawEdges.length + ' Edges';
+                filterAndLayoutNodes();
+                updateTablesAndCharts(rawNodes);
+            } catch (e) {
+                showConnection(false);
+            }
+        }
+        setInterval(pollTelemetry, 1000);
+        pollTelemetry();
+    </script>
+</body>
+</html>
