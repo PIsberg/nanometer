@@ -111,4 +111,32 @@ public class W3CTraceContextTest {
         W3CTraceContext.clear();
         assertNull(W3CTraceContext.outgoingTraceParent());
     }
+
+    @Test
+    public void aLaterVersionIsReadAsVersionZeroRatherThanDiscarded() {
+        String ids = "-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+        assertNotNull(W3CTraceContext.parseTraceParent("01" + ids), "the spec requires this");
+        assertNotNull(W3CTraceContext.parseTraceParent("01" + ids + "-future"), "fields may be appended");
+        assertNull(W3CTraceContext.parseTraceParent("00" + ids + "-extra"), "but not to version 00");
+        assertNull(W3CTraceContext.parseTraceParent("ff" + ids), "ff is reserved as invalid");
+    }
+
+    @Test
+    public void onlyLowercaseHexIsAnIdentifier() {
+        assertNull(W3CTraceContext.parseTraceParent(
+                "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"));
+        // Long.parseUnsignedLong accepts a leading plus sign.
+        assertNull(W3CTraceContext.parseTraceParent(
+                "00-+bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
+    }
+
+    @Test
+    public void sampledIsOneBitOfTheFlagsNotTheWholeByte() {
+        String ids = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-";
+
+        assertTrue(W3CTraceContext.parseTraceParent(ids + "03").sampled(),
+                "03 is sampled plus the level 2 random-trace-id flag");
+        assertFalse(W3CTraceContext.parseTraceParent(ids + "02").sampled());
+    }
 }
