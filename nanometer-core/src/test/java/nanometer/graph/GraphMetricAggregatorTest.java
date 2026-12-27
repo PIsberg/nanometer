@@ -147,4 +147,17 @@ public class GraphMetricAggregatorTest {
                     ns + " ns reported as " + upper + " ns, beyond the 12% error the layout claims");
         }
     }
+
+    @Test
+    public void clearForgetsTheRound() {
+        GraphMetricAggregator aggregator = new GraphMetricAggregator();
+        aggregator.processEvent(new RelationalMetricEvent(
+                1, 0, 1, "Svc", "call", 1_000_000L, "BoomException", System.currentTimeMillis()));
+        assertFalse(aggregator.getEdgeMetrics().isEmpty());
+
+        aggregator.clear();
+
+        assertTrue(aggregator.getNodeMetrics().isEmpty());
+        assertTrue(aggregator.getEdgeMetrics().isEmpty());
+    }
 }

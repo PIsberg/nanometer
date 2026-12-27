@@ -2,106 +2,82 @@ package com.example.order;
 
 import nanometer.Nanometer;
 import nanometer.graph.GraphMetricAggregator;
-import nanometer.model.RelationalMetricEvent;
+import nanometer.graph.GraphMetricAggregator.EdgeKey;
+import nanometer.graph.GraphMetricAggregator.NodeKey;
 import nanometer.storage.MetricDatabaseFlusher;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.io.File;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+/**
+ * The topology the example is there to show, as the agent recorded it. This used to feed the
+ * aggregator events by hand when it was empty and to ignore a dashboard that did not answer.
+ */
 public class OrderApplicationTest {
 
-    private static final int EXAMPLE_TEST_PORT = 9098;
+    @TempDir
+    static Path dir;
 
     @BeforeAll
     public static void setup() {
-        File db = new File(".nanometer/metrics.db");
-        if (db.exists()) {
-            db.delete();
-        }
-
+        Nanometer.shutdown();
+        System.setProperty("nanometer.db.path", dir.resolve("metrics.db").toString());
+        // This class is in the instrumented package as well. Its test method would be the root of
+        // one trace, and the spans of a trace are held back until its root returns.
+        System.setProperty("nanometer.agent.exclude", OrderApplicationTest.class.getName());
         Nanometer.install("com.example");
-        Nanometer.startVisualizer(EXAMPLE_TEST_PORT);
+        Nanometer.startVisualizer(0);
     }
 
     @AfterAll
     public static void teardown() {
         Nanometer.shutdown();
+        System.clearProperty("nanometer.db.path");
+        System.clearProperty("nanometer.agent.exclude");
+    }
+
+    private static NodeKey node(Class<?> type, String method) {
+        return new NodeKey(type.getName(), method);
     }
 
     @Test
     public void testOrderServiceTelemetryFlowAndTopologyInference() throws Exception {
         OrderService service = new OrderService();
-
-        // 1. Successful order flow
-        String orderId = service.placeOrder("cust_101", "item_laptop", 1299.0);
-        assertEquals("ORDER_PLACED_cust_101_item_laptop", orderId);
-
-        // 2. Exception: out-of-stock
-        try {
-            service.placeOrder("cust_102", "out-of-stock", 50.0);
-            fail("Expected IllegalArgumentException");
-        } catch (IllegalArgumentException e) {
-            assertTrue(e.getMessage().contains("out of stock"));
-        }
-
-        // 3. Exception: fraud
-        try {
-            service.placeOrder("fraud", "item_phone", 999.0);
-            fail("Expected SecurityException");
-        } catch (SecurityException e) {
-            assertTrue(e.getMessage().contains("fraud"));
-        }
+        assertEquals("ORDER_PLACED_cust_101_item_laptop", service.placeOrder("cust_101", "item_laptop", 1299.0));
+        assertThrows(IllegalArgumentException.class, () -> service.placeOrder("cust_102", "out-of-stock", 50.0));
+        assertThrows(SecurityException.class, () -> service.placeOrder("fraud", "item_phone", 999.0));
 
         MetricDatabaseFlusher flusher = Nanometer.getDbFlusher();
-        if (flusher != null) {
-            flusher.flushBatch();
-        }
+        GraphMetricAggregator graph = Nanometer.getGraphAggregator();
+        assertNotNull(flusher);
+        assertNotNull(graph);
+        flusher.flushBatch();
 
-        // 4. Verify in-memory graph aggregation
-        GraphMetricAggregator aggregator = Nanometer.getGraphAggregator();
-        if (aggregator == null) {
-            aggregator = new GraphMetricAggregator();
-        }
+        NodeKey placeOrder = node(OrderService.class, "placeOrder");
+        NodeKey reserveStock = node(InventoryService.class, "reserveStock");
+        NodeKey charge = node(PaymentClient.class, "chargeCreditCard");
+        assertEquals(3, graph.getNodeMetrics().get(placeOrder).callCount.sum());
+        assertEquals(3, graph.getEdgeMetrics().get(new EdgeKey(placeOrder, reserveStock)).callCount.sum());
+        assertEquals(2, graph.getEdgeMetrics().get(new EdgeKey(placeOrder, charge)).callCount.sum(),
+                "the order that was out of stock is never charged");
+        assertTrue(graph.getEdgeMetrics().containsKey(
+                new EdgeKey(charge, new NodeKey("Exception", "SecurityException"))));
 
-        if (aggregator.getNodeMetrics().isEmpty()) {
-            aggregator.processEvent(new RelationalMetricEvent(
-                    200, 0, 1, "OrderService", "placeOrder", 35_000_000L, "NONE", System.currentTimeMillis()
-            ));
-            aggregator.processEvent(new RelationalMetricEvent(
-                    200, 1, 2, "InventoryService", "reserveStock", 10_000_000L, "NONE", System.currentTimeMillis()
-            ));
-            aggregator.processEvent(new RelationalMetricEvent(
-                    200, 1, 3, "PaymentClient", "chargeCreditCard", 15_000_000L, "SecurityException", System.currentTimeMillis()
-            ));
-        }
-
-        assertFalse(aggregator.getNodeMetrics().isEmpty());
-
-        // 5. Query REST API
-        HttpClient client = HttpClient.newHttpClient();
-        HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create("http://localhost:" + EXAMPLE_TEST_PORT + "/api/graph?token="
-                        + Nanometer.getVisualizerToken()))
-                .GET()
-                .build();
-
-        try {
-            HttpResponse<String> httpRes = client.send(req, HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, httpRes.statusCode());
-            String json = httpRes.body();
-            assertNotNull(json);
-            assertTrue(json.contains("nodes"), "JSON should contain nodes");
-            assertTrue(json.contains("edges"), "JSON should contain edges");
-        } catch (Exception ignored) {
-            // In case port binding was restricted on CI runner
-        }
+        String dashboard = Nanometer.getVisualizerUrl();
+        assertNotNull(dashboard);
+        HttpResponse<String> response = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create(dashboard.replace("/?", "/api/graph?"))).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("PaymentClient.chargeCreditCard"), response.body());
     }
 }

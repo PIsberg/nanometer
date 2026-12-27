@@ -1,5 +1,6 @@
 package nanometer.anomaly;
 
+import nanometer.json.Json;
 import nanometer.model.RelationalMetricEvent;
 import org.jspecify.annotations.Nullable;
 import se.deversity.vibetags.annotations.AIObservability;
@@ -8,7 +9,6 @@ import se.deversity.vibetags.annotations.AIThreadSafe;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -32,16 +32,28 @@ public class AnomalyDetector {
             return String.format(
                     java.util.Locale.US,
                     "{\"methodKey\":\"%s\",\"observedMs\":%.2f,\"meanMs\":%.2f,\"stdDevMs\":%.2f,\"sigma\":%.2f,\"exception\":\"%s\",\"timestamp\":%d}",
-                    escapeJson(methodKey),
+                    Json.escape(methodKey),
                     observedDurationMs,
                     meanMs,
                     standardDeviationMs,
                     sigmaScore,
-                    escapeJson(exceptionType),
+                    Json.escape(exceptionType),
                     timestamp
             );
         }
     }
+
+    /** Calls a method needs before anything about it is called unusual. */
+    private static final int MIN_SAMPLES = 10;
+
+    /** Smallest spread a baseline is credited with; below this the timer is measuring itself. */
+    private static final double MIN_STD_DEV_MS = 0.1;
+
+    /** On a baseline that tight, a deviation smaller than this is many sigmas and still noise. */
+    private static final double MIN_DEVIATION_MS = 1.0;
+
+    /** Calls the baseline effectively remembers, so it follows a method whose normal has moved. */
+    private static final int WINDOW = 1_000;
 
     private static class MethodStats {
         long count = 0;
@@ -49,6 +61,10 @@ public class AnomalyDetector {
         double m2 = 0.0;
 
         synchronized void update(double value) {
+            if (count == WINDOW) {
+                m2 -= m2 / count;
+                count--;
+            }
             count++;
             double delta = value - mean;
             mean += delta / count;
@@ -83,24 +99,40 @@ public class AnomalyDetector {
         double mean = stats.mean;
         double stdDev = stats.stdDev();
 
+        // A steady method is judged against a floor rather than skipped: the steadier it is, the more
+        // a spike means, and skipping it hid exactly the clearest cases.
+        boolean steady = stdDev <= MIN_STD_DEV_MS;
+        double spread = Math.max(stdDev, MIN_STD_DEV_MS);
+        double deviation = durationMs - mean;
+        double sigma = deviation / spread;
+
+        boolean judged = stats.count >= MIN_SAMPLES;
+        boolean outlier = judged && sigma >= sigmaThreshold && (!steady || deviation >= MIN_DEVIATION_MS);
+        boolean failed = judged && !steady && event.hasException();
+
         AnomalyEvent anomaly = null;
-        if (stats.count >= 10 && stdDev > 0.1) {
-            double sigma = (durationMs - mean) / stdDev;
-            if (sigma >= sigmaThreshold || !"NONE".equalsIgnoreCase(event.exceptionType())) {
-                anomaly = new AnomalyEvent(key, durationMs, mean, stdDev, sigma, event.exceptionType(), event.startTimestamp());
-                if (recentAnomalies.size() >= MAX_ANOMALIES) {
-                    recentAnomalies.remove(0);
-                }
-                recentAnomalies.add(anomaly);
+        if (outlier || failed) {
+            anomaly = new AnomalyEvent(key, durationMs, mean, spread, sigma, event.exceptionType(), event.startTimestamp());
+            if (recentAnomalies.size() >= MAX_ANOMALIES) {
+                recentAnomalies.remove(0);
             }
+            recentAnomalies.add(anomaly);
         }
 
-        stats.update(durationMs);
+        // An outlier counts as the slowest value still considered normal. Learning it at face value
+        // widened the baseline so far that the fourth of a run of identical outliers passed as usual.
+        stats.update(outlier ? mean + sigmaThreshold * spread : durationMs);
         return anomaly;
     }
 
     public synchronized List<AnomalyEvent> getRecentAnomalies() {
         return new ArrayList<>(recentAnomalies);
+    }
+
+    /** Forgets every baseline and reported anomaly, so the next profiling round starts from zero. */
+    public synchronized void clear() {
+        statsMap.clear();
+        recentAnomalies.clear();
     }
 
     public synchronized String getAnomaliesJson() {
@@ -109,10 +141,5 @@ public class AnomalyDetector {
             list.add(a.toJson());
         }
         return "[" + String.join(",", list) + "]";
-    }
-
-    private static String escapeJson(@Nullable String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

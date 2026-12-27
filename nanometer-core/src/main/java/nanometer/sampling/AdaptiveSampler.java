@@ -1,5 +1,6 @@
 package nanometer.sampling;
 
+import nanometer.json.Json;
 import nanometer.model.RelationalMetricEvent;
 import se.deversity.vibetags.annotations.AIObservability;
 import se.deversity.vibetags.annotations.AIPublicAPI;
@@ -36,19 +37,7 @@ public class AdaptiveSampler {
     }
 
     public boolean shouldSample(long durationNanos, String exceptionType) {
-        boolean isError = !"NONE".equalsIgnoreCase(exceptionType);
-        double durationMs = durationNanos / 1_000_000.0;
-
-        // Tail sampling: always keep errors and slow transactions
-        if (tailSamplingEnabled.get() && (isError || durationMs >= slowTraceThresholdMs.get())) {
-            return true;
-        }
-
-        double rate = sampleRate.get();
-        if (rate >= 1.0) return true;
-        if (rate <= 0.0) return false;
-
-        return ThreadLocalRandom.current().nextDouble() < rate;
+        return shouldSampleTrace(durationNanos, !RelationalMetricEvent.NO_EXCEPTION.equalsIgnoreCase(exceptionType));
     }
 
     /**
@@ -77,16 +66,35 @@ public class AdaptiveSampler {
         return ThreadLocalRandom.current().nextDouble() < rate;
     }
 
+    /**
+     * Whether spans of this class are recorded. With no package added everything the agent
+     * instruments is recorded; adding packages narrows that at runtime, without retransforming.
+     */
     public boolean isClassIncluded(String className) {
         if (activePackages.isEmpty()) {
             return true;
         }
         for (String pkg : activePackages) {
-            if (className.startsWith(pkg)) {
+            if (isInPackage(className, pkg)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Whether {@code className} is the class or package {@code prefix}, or sits inside it. A plain
+     * {@code startsWith} also claims {@code com.example.orders} for {@code com.example.order}.
+     */
+    public static boolean isInPackage(String className, String prefix) {
+        if (!className.startsWith(prefix)) {
+            return false;
+        }
+        if (className.length() == prefix.length() || prefix.endsWith(".")) {
+            return true;
+        }
+        char next = className.charAt(prefix.length());
+        return next == '.' || next == '$';
     }
 
     public void addPackage(String pkgPrefix) {
@@ -105,7 +113,14 @@ public class AdaptiveSampler {
         return sampleRate.get();
     }
 
+    /**
+     * @param rate share of ordinary traces to keep; clamped to 0..1
+     * @throws IllegalArgumentException if {@code rate} is NaN, which would drop every trace
+     */
     public void setSampleRate(double rate) {
+        if (Double.isNaN(rate)) {
+            throw new IllegalArgumentException("sample rate must be a number");
+        }
         this.sampleRate.set(Math.max(0.0, Math.min(1.0, rate)));
     }
 
@@ -121,7 +136,11 @@ public class AdaptiveSampler {
         return slowTraceThresholdMs.get();
     }
 
+    /** @throws IllegalArgumentException if {@code thresholdMs} is NaN or infinite */
     public void setSlowTraceThresholdMs(double thresholdMs) {
+        if (!Double.isFinite(thresholdMs)) {
+            throw new IllegalArgumentException("slow trace threshold must be a finite number");
+        }
         this.slowTraceThresholdMs.set(Math.max(0.0, thresholdMs));
     }
 
@@ -132,7 +151,7 @@ public class AdaptiveSampler {
                 sampleRate.get(),
                 tailSamplingEnabled.get(),
                 slowTraceThresholdMs.get(),
-                String.join(",", activePackages.stream().map(p -> "\"" + p + "\"").toList())
+                String.join(",", activePackages.stream().map(p -> "\"" + Json.escape(p) + "\"").toList())
         );
     }
 }

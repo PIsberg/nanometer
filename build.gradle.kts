@@ -1,3 +1,18 @@
+import javax.xml.parsers.DocumentBuilderFactory
+
+/**
+ * Dependency versions, read from the Maven parent POM. This build kept its own copy, updates reached
+ * only the other one, and CI went on testing Gradle against Byte Buddy 1.14.12 and SQLite 3.45.1.0
+ * long after the released artifacts had moved to 1.18.13 and 3.53.4.0.
+ */
+val versions: Map<String, String> = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+    .parse(file("pom.xml")).documentElement
+    .getElementsByTagName("properties").item(0).childNodes
+    .let { nodes -> (0 until nodes.length).map(nodes::item) }
+    .filter { it.nodeName.endsWith(".version") }
+    .associate { it.nodeName to it.textContent.trim() }
+extra["versions"] = versions
+
 allprojects {
     group = "io.nanometer"
     version = "0.1.0"
@@ -23,10 +38,10 @@ subprojects {
     }
 
     dependencies {
-        val jspecifyVersion = "1.0.0"
-        val spotbugsVersion = "4.8.3"
-        val vibetagsVersion = "1.2.5"
-        val junitVersion = "5.10.2"
+        val jspecifyVersion = versions.getValue("jspecify.version")
+        val spotbugsVersion = versions.getValue("spotbugs.version")
+        val vibetagsVersion = versions.getValue("vibetags.version")
+        val junitVersion = versions.getValue("junit.version")
 
         "api"("org.jspecify:jspecify:$jspecifyVersion")
         "compileOnly"("com.github.spotbugs:spotbugs-annotations:$spotbugsVersion")

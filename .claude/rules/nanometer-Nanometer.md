@@ -15,4 +15,5 @@ paths: ["**/Nanometer.java"]
 
 ## Public API Surface Protection
 - **Rule**: Exposes public API. Preserve signature, Javadoc, and behavior without breaking backwards or source compatibility.
+- **Reason**: Public entrypoint for embedding Nanometer in host applications and libraries
 <!-- VIBETAGS-END -->

@@ -1,5 +1,6 @@
 package nanometer.discovery;
 
+import nanometer.json.Json;
 import nanometer.graph.GraphMetricAggregator;
 import nanometer.system.SystemMetricsSampler;
 import nanometer.system.SystemMetricsSampler.SystemSnapshot;
@@ -45,8 +46,8 @@ public class GraphAutoDiscoveryEngine {
             nodeJsonList.add(String.format(
                     java.util.Locale.US,
                     "{\"id\":\"%s\",\"label\":\"%s\",\"calls\":%d,\"errors\":%d,\"p95\":%.2f,\"avg\":%.2f,\"isException\":%b}",
-                    escapeJson(key.toString()),
-                    escapeJson(key.methodName()),
+                    Json.escape(key.toString()),
+                    Json.escape(key.methodName()),
                     stats.callCount.sum(),
                     stats.errorCount.sum(),
                     stats.p95Ms(),
@@ -63,9 +64,10 @@ public class GraphAutoDiscoveryEngine {
             GraphMetricAggregator.EdgeStats stats = entry.getValue();
 
             edgeJsonList.add(String.format(
+                    java.util.Locale.US,
                     "{\"source\":\"%s\",\"target\":\"%s\",\"calls\":%d,\"errors\":%d}",
-                    escapeJson(edge.source().toString()),
-                    escapeJson(edge.target().toString()),
+                    Json.escape(edge.source().toString()),
+                    Json.escape(edge.target().toString()),
                     stats.callCount.sum(),
                     stats.errorCount.sum()
             ));
@@ -79,12 +81,5 @@ public class GraphAutoDiscoveryEngine {
 
         sb.append(" }");
         return sb.toString();
-    }
-
-    private static String escapeJson(@Nullable String s) {
-        if (s == null) {
-            return "";
-        }
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

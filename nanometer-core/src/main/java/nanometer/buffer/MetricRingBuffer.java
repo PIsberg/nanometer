@@ -47,8 +47,10 @@ public class MetricRingBuffer {
     private final LongAdder droppedCount = new LongAdder();
 
     public MetricRingBuffer(int bufferSize) {
-        if (Integer.bitCount(bufferSize) != 1) {
-            throw new IllegalArgumentException("Buffer size must be a power of 2");
+        // Two is the floor, not one: with a single slot "published at pos" and "free for pos + 1" are
+        // the same stamp, and an offer into a full buffer overwrites instead of being shed.
+        if (bufferSize < 2 || Integer.bitCount(bufferSize) != 1) {
+            throw new IllegalArgumentException("Buffer size must be a power of 2 and at least 2, was " + bufferSize);
         }
         this.capacity = bufferSize;
         this.mask = bufferSize - 1;

@@ -1,9 +1,7 @@
 package nanometer.it.driver;
 
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 
 /**
  * Drives an instrumented class that is defined by a <em>child</em> class loader rather than by the
@@ -74,25 +72,6 @@ public final class ChildLoaderDriver {
         Object instance = target.getDeclaredConstructor().newInstance();
         target.getMethod("parent").invoke(instance);
 
-        Class<?> interceptor = Class.forName("nanometer.agent.AutoMetricInterceptor");
-        Object buffer = interceptor.getMethod("getBuffer").invoke(null);
-        List<?> events = (List<?>) buffer.getClass().getMethod("drainAll").invoke(buffer);
-
-        for (Object event : events) {
-            Class<?> type = event.getClass();
-            System.out.println("EVENT"
-                    + " class=" + value(type, event, "className")
-                    + " method=" + value(type, event, "methodName")
-                    + " traceId=" + value(type, event, "traceIdHex")
-                    + " spanId=" + value(type, event, "currentSpanId")
-                    + " parentSpanId=" + value(type, event, "parentSpanId")
-                    + " exception=" + value(type, event, "exceptionType"));
-        }
-        System.out.println("EVENT_COUNT=" + events.size());
-    }
-
-    private static Object value(Class<?> type, Object event, String accessor) throws Exception {
-        Method method = type.getMethod(accessor);
-        return method.invoke(event);
+        RecordedEvents.print();
     }
 }

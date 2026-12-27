@@ -1,5 +1,7 @@
 package nanometer.storage;
 
+import java.nio.file.Path;
+import org.junit.jupiter.api.io.TempDir;
 import nanometer.anomaly.AnomalyDetector;
 import nanometer.buffer.MetricRingBuffer;
 import nanometer.graph.GraphMetricAggregator;
@@ -180,5 +182,109 @@ public class MetricDatabaseFlusherTest {
             rs.next();
             return rs.getString(1);
         }
+    }
+
+    @Test
+    public void oneFlushDrainsEverythingThatIsWaiting() throws Exception {
+        Connection connection = DriverManager.getConnection("jdbc:sqlite::memory:");
+        MetricRingBuffer buffer = MetricRingBuffer.createDefault();
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                connection, buffer, new GraphMetricAggregator());
+
+        for (int i = 0; i < 10_000; i++) {
+            buffer.offer(timed("burst", 1_000L));
+        }
+        flusher.flushBatch();
+
+        // One batch of 2,000 every 500 ms capped ingestion at 4,000 spans a second however fast
+        // SQLite was, so anything busier shed telemetry with the database idle.
+        assertEquals(0, buffer.size());
+        assertEquals(10_000, rowCount(connection));
+
+        flusher.shutdown();
+    }
+
+    @Test
+    public void shutdownPersistsEverythingStillBuffered(@TempDir Path dir) throws Exception {
+        String url = "jdbc:sqlite:" + dir.resolve("metrics.db");
+        MetricRingBuffer buffer = MetricRingBuffer.createDefault();
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                DriverManager.getConnection(url), buffer, new GraphMetricAggregator());
+
+        for (int i = 0; i < 10_000; i++) {
+            buffer.offer(timed("last-words", 1_000L));
+        }
+        flusher.shutdown();
+
+        try (Connection reopened = DriverManager.getConnection(url)) {
+            assertEquals(10_000, rowCount(reopened), "the spans before exit are the ones worth having");
+        }
+    }
+
+    @Test
+    public void aPruneThatFindsNothingDoesNotKeepTheWriteLock(@TempDir Path dir) throws Exception {
+        String url = "jdbc:sqlite:" + dir.resolve("metrics.db");
+        MetricRingBuffer buffer = new MetricRingBuffer(16);
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                DriverManager.getConnection(url), buffer, new GraphMetricAggregator());
+        try (Connection other = DriverManager.getConnection(url)) {
+            buffer.offer(timed("fresh", 1_000L));
+            flusher.flushBatch();
+
+            flusher.pruneExpiredRows();
+
+            // A DELETE takes the lock even when it matches no rows, and only a commit gives it back.
+            try (Statement stmt = other.createStatement()) {
+                stmt.execute("PRAGMA busy_timeout=200;");
+                assertDoesNotThrow(() -> stmt.execute("CREATE TABLE second_process (x INTEGER);"),
+                        "a second JVM sharing this file is locked out until the next flush");
+            }
+        } finally {
+            flusher.shutdown();
+        }
+    }
+
+    @Test
+    public void aConsumerThatThrowsDoesNotCostTheBatchOrTheSchedule() throws Exception {
+        Connection connection = DriverManager.getConnection("jdbc:sqlite::memory:");
+        MetricRingBuffer buffer = new MetricRingBuffer(16);
+        AnomalyDetector broken = new AnomalyDetector() {
+            @Override
+            public AnomalyEvent evaluate(RelationalMetricEvent event) {
+                throw new IllegalStateException("detector bug");
+            }
+        };
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                connection, buffer, new GraphMetricAggregator(),
+                MetricDatabaseFlusher.DEFAULT_RETENTION, broken, null);
+
+        buffer.offer(timed("kept", 1_000L));
+
+        // An exception escaping a scheduleAtFixedRate task cancels it for good, without a word.
+        assertDoesNotThrow(flusher::flushBatch);
+        assertEquals(1, rowCount(connection));
+
+        flusher.shutdown();
+    }
+
+    @Test
+    public void theTableIsBoundedByRowsAsWellAsByAge() throws Exception {
+        Connection connection = DriverManager.getConnection("jdbc:sqlite::memory:");
+        MetricRingBuffer buffer = new MetricRingBuffer(128);
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                connection, buffer, new GraphMetricAggregator());
+        for (int i = 0; i < 100; i++) {
+            buffer.offer(timed(i < 99 ? "old" : "newest", 1_000L));
+        }
+        flusher.flushBatch();
+
+        flusher.pruneExcessRows(1);
+
+        assertEquals(1, rowCount(connection));
+        assertEquals("newest", singleMethodName(connection), "the oldest rows go first");
+
+        flusher.pruneExcessRows(1);
+        assertEquals(1, rowCount(connection));
+        flusher.shutdown();
     }
 }

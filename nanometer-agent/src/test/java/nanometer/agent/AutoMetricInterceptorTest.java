@@ -1,5 +1,6 @@
 package nanometer.agent;
 
+import nanometer.profiling.JfrProfileSampler;
 import nanometer.buffer.MetricRingBuffer;
 import nanometer.sampling.AdaptiveSampler;
 import nanometer.trace.W3CTraceContext;
@@ -336,6 +337,161 @@ public class AutoMetricInterceptorTest {
                 throw e;
             }
             throw new RuntimeException(t);
+        }
+    }
+
+    private static long rootValue(JfrProfileSampler profiler) {
+        String json = profiler.generateFlamegraphJson();
+        String marker = "\"name\":\"root\",\"value\":";
+        int from = json.indexOf(marker) + marker.length();
+        int to = from;
+        while (Character.isDigit(json.charAt(to))) {
+            to++;
+        }
+        return Long.parseLong(json.substring(from, to));
+    }
+
+    @Test
+    public void nestedSlowCallsAreCountedOnceInTheFlamegraph() throws Throwable {
+        JfrProfileSampler profiler = new JfrProfileSampler();
+        AutoMetricInterceptor.setProfileSampler(profiler);
+        try {
+            Method method = TestService.class.getMethod("successfulCall");
+            AutoMetricInterceptor.intercept(method, () -> nested(method, () -> nested(method, () -> {
+                Thread.sleep(80);
+                return "SLOW";
+            })));
+
+            long wallNs = buffer.drainAll().stream().mapToLong(RelationalMetricEvent::durationNs).max().orElseThrow();
+            assertTrue(profiler.getSampleCount() > 0, "nothing was profiled");
+            // Each enclosing slow call used to add its whole duration again, so one 80 ms sleep
+            // three frames deep read as 240 ms.
+            assertTrue(rootValue(profiler) <= wallNs,
+                    "flamegraph total " + rootValue(profiler) + " ns exceeds the " + wallNs + " ns that elapsed");
+            assertTrue(rootValue(profiler) >= wallNs / 2, "and it must still account for the time");
+        } finally {
+            AutoMetricInterceptor.setProfileSampler(new JfrProfileSampler());
+        }
+    }
+
+    @Test
+    public void theProfilersOwnFramesAreNotInTheProfile() throws Throwable {
+        JfrProfileSampler profiler = new JfrProfileSampler();
+        AutoMetricInterceptor.setProfileSampler(profiler);
+        try {
+            Method method = TestService.class.getMethod("successfulCall");
+            AutoMetricInterceptor.intercept(method, () -> {
+                Thread.sleep(60);
+                return "SLOW";
+            });
+
+            String json = profiler.generateFlamegraphJson();
+            assertTrue(json.contains("theProfilersOwnFramesAreNotInTheProfile"), json);
+            assertFalse(json.contains("java.lang.Thread.getStackTrace"), json);
+            assertFalse(json.contains("AutoMetricInterceptor.exitSpan"), json);
+        } finally {
+            AutoMetricInterceptor.setProfileSampler(new JfrProfileSampler());
+        }
+    }
+
+    @Test
+    public void twoCallsUnderOneInboundRequestAreTwoSpans() throws Throwable {
+        W3CTraceContext.adoptIncoming("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+        try {
+            Method method = TestService.class.getMethod("successfulCall");
+            TestService instance = new TestService();
+            AutoMetricInterceptor.intercept(method, instance::successfulCall);
+            AutoMetricInterceptor.intercept(method, instance::successfulCall);
+
+            List<RelationalMetricEvent> events = buffer.drainAll();
+            assertEquals(2, events.size());
+            assertNotEquals(events.get(0).currentSpanId(), events.get(1).currentSpanId(),
+                    "a filter and the handler after it are separate spans; one id for both makes a "
+                            + "collector overwrite the first with the second");
+            assertEquals(events.get(0).traceIdHex(), events.get(1).traceIdHex());
+            assertEquals(events.get(0).parentSpanId(), events.get(1).parentSpanId());
+        } finally {
+            W3CTraceContext.clear();
+        }
+    }
+
+    @Test
+    public void anOutboundCallCarriesTheSpanItIsMadeFrom() throws Throwable {
+        W3CTraceContext.clear();
+        Method method = TestService.class.getMethod("successfulCall");
+        String[] header = new String[1];
+
+        AutoMetricInterceptor.intercept(method, () -> nested(method, () -> {
+            header[0] = W3CTraceContext.outgoingTraceParent();
+            return "SUCCESS";
+        }));
+
+        RelationalMetricEvent innermost = buffer.drainAll().get(0);
+        assertNotNull(header[0], "a trace the agent started itself never left the process");
+        W3CTraceContext.TraceSpan downstream = W3CTraceContext.parseTraceParent(header[0]);
+        assertEquals(innermost.traceIdHex(), downstream.getTraceIdHex());
+        assertEquals(innermost.currentSpanId(), downstream.parentSpanId());
+        assertNull(W3CTraceContext.outgoingTraceParent(), "and it ends with the trace");
+    }
+
+    @Test
+    public void theSamplersPackageFilterDecidesWhatIsRecorded() throws Throwable {
+        AdaptiveSampler sampler = new AdaptiveSampler(1.0, "com.elsewhere");
+        AutoMetricInterceptor.setSampler(sampler);
+        try {
+            Method method = TestService.class.getMethod("successfulCall");
+            TestService instance = new TestService();
+
+            AutoMetricInterceptor.intercept(method, instance::successfulCall);
+            assertEquals(0, buffer.size(), "addPackage was public API that nothing consulted");
+
+            sampler.addPackage("nanometer.agent");
+            AutoMetricInterceptor.intercept(method, instance::successfulCall);
+            assertEquals(1, buffer.size());
+        } finally {
+            AutoMetricInterceptor.setSampler(new AdaptiveSampler());
+        }
+    }
+
+    @Test
+    public void aLostExitDoesNotAdoptLaterRequestsOnTheThread() throws Throwable {
+        // A stack overflow inside the exit hook is suppressed, so that frame is never closed.
+        long outer = AutoMetricInterceptor.enterSpan("Svc", "outer");
+        AutoMetricInterceptor.enterSpan("Svc", "exitLost");
+        AutoMetricInterceptor.exitSpan("Svc", "outer", outer, null);
+        buffer.drainAll();
+
+        Method method = TestService.class.getMethod("successfulCall");
+        AutoMetricInterceptor.intercept(method, new TestService()::successfulCall);
+
+        List<RelationalMetricEvent> next = buffer.drainAll();
+        assertEquals(1, next.size(), "the next request never closed its trace, so nothing came out");
+        assertFalse(next.get(0).hasParent(), "it became a child of " + next.get(0).parentMethodName());
+    }
+
+    @Test
+    public void aFailedEntryHookIsNotReportedAsACallThatRanSinceBoot() {
+        long outer = AutoMetricInterceptor.enterSpan("Svc", "outer");
+        // Advice hands back the default value when the suppressed entry hook threw.
+        AutoMetricInterceptor.exitSpan("Svc", "entryFailed", 0L, null);
+        AutoMetricInterceptor.exitSpan("Svc", "outer", outer, null);
+
+        assertEquals(List.of("outer"),
+                buffer.drainAll().stream().map(RelationalMetricEvent::methodName).toList());
+    }
+
+    @Test
+    public void aContextTheApplicationSetInsideASpanWinsForOutboundCalls() throws Throwable {
+        W3CTraceContext.clear();
+        Method method = TestService.class.getMethod("successfulCall");
+        try {
+            AutoMetricInterceptor.intercept(method, () -> {
+                W3CTraceContext.TraceSpan own = W3CTraceContext.startRootSpan();
+                assertEquals(own.toTraceParent(), W3CTraceContext.outgoingTraceParent());
+                return "SUCCESS";
+            });
+        } finally {
+            W3CTraceContext.clear();
         }
     }
 }

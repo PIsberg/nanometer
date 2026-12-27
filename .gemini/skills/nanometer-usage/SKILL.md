@@ -57,16 +57,19 @@ public class Main {
 Run with `-javaagent` on JVM launch without altering codebase:
 
 ```bash
-java -javaagent:nanometer-api-0.1.0-all.jar=com.example.service -jar app.jar
+java -javaagent:nanometer-api-0.1.0-all.jar=com.example.service,port=9090 -jar app.jar
 ```
+
+Store and dashboard are started too. `dashboard=false` records without serving one.
 
 ---
 
 ## 📊 Endpoints & Verification
 
-* **HTML Dashboard**: `http://localhost:<port>/`
-* **JSON REST API**: `http://localhost:<port>/api/graph`
-* **Local SQLite Store**: `.nanometer/metrics.db`
+* **HTML Dashboard**: `Nanometer.getVisualizerUrl()`, also printed at startup. It carries an access token; without it every request is answered with 401.
+* **JSON REST API**: `http://127.0.0.1:<port>/api/graph`, with the token in the `X-Nanometer-Token` header
+* **Local SQLite Store**: `.nanometer/metrics.db`, or the path in the `nanometer.db.path` property. Durations are in `duration_ns`.
+* The other endpoints and properties are listed in `docs/usage.md`.
 
 ---
 
@@ -74,17 +77,19 @@ java -javaagent:nanometer-api-0.1.0-all.jar=com.example.service -jar app.jar
 
 When writing integration or unit tests involving Nanometer:
 
-1. Clean up database before tests:
+1. Give the test a store of its own, before installing:
    ```java
-   new File(".nanometer/metrics.db").delete();
+   System.setProperty("nanometer.db.path", tempDir.resolve("metrics.db").toString());
    ```
+   If the test class is inside the instrumented package, name it in `nanometer.agent.exclude`. Otherwise the test method is the root of one trace, and its spans are held back until it returns.
 2. Flush buffered events before assertions:
    ```java
    if (Nanometer.getDbFlusher() != null) {
        Nanometer.getDbFlusher().flushBatch();
    }
    ```
-3. Shutdown gracefully in `@AfterAll`:
+3. Assert on what was recorded. Do not add events by hand when there are none: that hides an agent that instruments nothing.
+4. Shutdown gracefully in `@AfterAll`:
    ```java
    Nanometer.shutdown();
    ```

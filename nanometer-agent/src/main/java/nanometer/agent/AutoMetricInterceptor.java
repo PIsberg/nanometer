@@ -16,6 +16,7 @@ import se.deversity.vibetags.annotations.AIThreadSafe;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadLocalRandom;
@@ -39,6 +40,18 @@ import java.util.concurrent.ThreadLocalRandom;
 public class AutoMetricInterceptor {
 
     private static final int INITIAL_STACK_DEPTH = 64;
+
+    /** A call at least this long has its stack added to the flamegraph. */
+    private static final long PROFILE_THRESHOLD_NS = 50_000_000L;
+
+    /**
+     * What {@link #enterSpan} returns when it opened nothing, telling {@link #exitSpan} to close
+     * nothing. Zero because that is also what an advised method holds when the entry hook threw,
+     * which a stack overflow in the host makes it do.
+     */
+    private static final long NOT_RECORDED = 0L;
+
+    private static final String SELF = AutoMetricInterceptor.class.getName();
 
     /** Spans buffered for one trace before it stops being treated as a request. */
     private static final int MAX_PENDING_SPANS = 2048;
@@ -85,6 +98,12 @@ public class AutoMetricInterceptor {
         private long[] spanIds = new long[INITIAL_STACK_DEPTH];
         private String[] classNames = new String[INITIAL_STACK_DEPTH];
         private String[] methodNames = new String[INITIAL_STACK_DEPTH];
+
+        /** Start reading of each frame, which is how an exit finds the frame it belongs to. */
+        private long[] startNanos = new long[INITIAL_STACK_DEPTH];
+
+        /** Time inside each frame already in the flamegraph through a callee's sample. */
+        private long[] profiledNanos = new long[INITIAL_STACK_DEPTH];
         private int depth;
 
         private long traceIdHigh;
@@ -116,7 +135,11 @@ public class AutoMetricInterceptor {
         /** Caller's span id when this trace continues one from another process; 0 otherwise. */
         private long remoteParentSpanId;
 
+        /** The context the trace was opened from, or {@code null} if it started here. */
+        private W3CTraceContext.@Nullable TraceSpan inbound;
+
         void resetTrace() {
+            inbound = null;
             remoteParentSpanId = 0L;
             pending.clear();
             anyError = false;
@@ -124,23 +147,35 @@ public class AutoMetricInterceptor {
             degraded = false;
         }
 
-        void push(long spanId, String className, String methodName) {
+        void push(long spanId, String className, String methodName, long start) {
             if (depth == spanIds.length) {
                 int grown = spanIds.length * 2;
-                long[] ids = new long[grown];
-                String[] cns = new String[grown];
-                String[] mns = new String[grown];
-                System.arraycopy(spanIds, 0, ids, 0, depth);
-                System.arraycopy(classNames, 0, cns, 0, depth);
-                System.arraycopy(methodNames, 0, mns, 0, depth);
-                spanIds = ids;
-                classNames = cns;
-                methodNames = mns;
+                classNames = Arrays.copyOf(classNames, grown);
+                methodNames = Arrays.copyOf(methodNames, grown);
+                startNanos = Arrays.copyOf(startNanos, grown);
+                profiledNanos = Arrays.copyOf(profiledNanos, grown);
+                spanIds = Arrays.copyOf(spanIds, grown);
             }
             spanIds[depth] = spanId;
             classNames[depth] = className;
             methodNames[depth] = methodName;
+            startNanos[depth] = start;
+            profiledNanos[depth] = 0L;
             depth++;
+        }
+
+        /**
+         * Index of the innermost frame opened at {@code start}, or -1. Almost always the top one.
+         * Frames above it lost their exit, for example to a stack overflow inside the exit hook;
+         * popping one frame per exit regardless would leave the stack one too deep for good, and
+         * every later request on this pooled thread would descend from a call that ended long ago.
+         */
+        int frameOpenedAt(long start) {
+            int frame = depth - 1;
+            while (frame >= 0 && startNanos[frame] != start) {
+                frame--;
+            }
+            return frame;
         }
     }
 
@@ -149,6 +184,10 @@ public class AutoMetricInterceptor {
     private static volatile MetricRingBuffer buffer = MetricRingBuffer.createDefault();
     private static volatile AdaptiveSampler sampler = new AdaptiveSampler();
     private static volatile JfrProfileSampler profileSampler = new JfrProfileSampler();
+
+    static {
+        W3CTraceContext.setOutgoingContext(AutoMetricInterceptor::outgoingContext);
+    }
 
     public static void setBuffer(MetricRingBuffer ringBuffer) {
         buffer = ringBuffer;
@@ -177,10 +216,19 @@ public class AutoMetricInterceptor {
     /**
      * Opens a span on the current thread and returns the monotonic start reading to hand back to
      * {@link #exitSpan}. Every call must be paired with exactly one {@code exitSpan}.
+     *
+     * <p>A class outside {@link AdaptiveSampler#isClassIncluded the sampler's packages} opens no
+     * span, so its callees attach to the nearest recorded caller.
      */
     public static long enterSpan(String className, String methodName) {
+        if (!sampler.isClassIncluded(className)) {
+            return NOT_RECORDED;
+        }
         SpanStack stack = SPANS.get();
         long startNanos = System.nanoTime();
+        if (startNanos == NOT_RECORDED) {
+            startNanos++;
+        }
 
         long spanId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
 
@@ -188,6 +236,7 @@ public class AutoMetricInterceptor {
             // Join an inbound distributed trace when one was adopted for this thread, so a trace
             // crosses the process boundary instead of restarting here.
             W3CTraceContext.TraceSpan inbound = W3CTraceContext.current();
+            stack.inbound = inbound;
             if (inbound != null) {
                 stack.traceIdHigh = inbound.traceIdHigh();
                 stack.traceIdLow = inbound.traceIdLow();
@@ -208,8 +257,27 @@ public class AutoMetricInterceptor {
             stack.rootNanos = startNanos;
         }
 
-        stack.push(spanId, className, methodName);
+        stack.push(spanId, className, methodName, startNanos);
         return startNanos;
+    }
+
+    /**
+     * The context for an outbound call made now: the innermost span open on this thread, unless the
+     * application set a context of its own inside the trace, which is then the more specific one.
+     */
+    private static W3CTraceContext.@Nullable TraceSpan outgoingContext(W3CTraceContext.@Nullable TraceSpan set) {
+        SpanStack stack = SPANS.get();
+        if (stack.depth == 0) {
+            SPANS.remove(); // get() created it, and this thread may never open a span
+            return set;
+        }
+        if (set != null && set != stack.inbound) {
+            return set;
+        }
+        int top = stack.depth - 1;
+        return new W3CTraceContext.TraceSpan(stack.traceIdHigh, stack.traceIdLow, stack.spanIds[top],
+                top > 0 ? stack.spanIds[top - 1] : stack.remoteParentSpanId,
+                stack.inbound == null || stack.inbound.sampled());
     }
 
     /**
@@ -219,20 +287,26 @@ public class AutoMetricInterceptor {
      */
     @AIPerformance(constraint = "Minimal execution overhead, atomic thread correlation")
     public static void exitSpan(String className, String methodName, long startNanos, @Nullable Throwable thrown) {
+        if (startNanos == NOT_RECORDED) {
+            return;
+        }
         long durationNs = System.nanoTime() - startNanos;
 
         SpanStack stack = SPANS.get();
-        if (stack.depth == 0) {
+        int frame = stack.frameOpenedAt(startNanos);
+        if (frame < 0) {
             // Unbalanced exit. Dropping this span is preferable to corrupting the stack for every
             // later call on this thread.
+            if (stack.depth == 0) {
+                SPANS.remove();
+            }
             return;
         }
 
-        stack.depth--;
-        int frame = stack.depth;
         long currentSpanId = stack.spanIds[frame];
-        stack.classNames[frame] = null;
-        stack.methodNames[frame] = null;
+        Arrays.fill(stack.classNames, frame, stack.depth, null);
+        Arrays.fill(stack.methodNames, frame, stack.depth, null);
+        stack.depth = frame;
 
         long parentSpanId = frame > 0 ? stack.spanIds[frame - 1] : stack.remoteParentSpanId;
         String parentClassName = frame > 0 ? stack.classNames[frame - 1] : RelationalMetricEvent.NO_PARENT;
@@ -246,9 +320,11 @@ public class AutoMetricInterceptor {
                 ? RelationalMetricEvent.NO_EXCEPTION
                 : thrown.getClass().getSimpleName();
 
-        // On-demand profiling if slow
-        if (durationNs >= 50_000_000L) {
-            profileSampler.recordStackTrace(Thread.currentThread().getStackTrace(), durationNs);
+        if (durationNs >= PROFILE_THRESHOLD_NS) {
+            profile(durationNs - stack.profiledNanos[frame]);
+            if (frame > 0) {
+                stack.profiledNanos[frame - 1] += durationNs;
+            }
         }
 
         RelationalMetricEvent event = new RelationalMetricEvent(
@@ -295,9 +371,33 @@ public class AutoMetricInterceptor {
                     stack.pending.clear();
                 }
             }
+            W3CTraceContext.TraceSpan inbound = stack.inbound;
+            if (inbound != null && inbound == W3CTraceContext.current()) {
+                // This root used the context's span id. A second root under the same request, such as
+                // the handler after a filter, is a sibling and needs an id of its own.
+                W3CTraceContext.set(new W3CTraceContext.TraceSpan(inbound.traceIdHigh(), inbound.traceIdLow(),
+                        ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE), inbound.parentSpanId(),
+                        inbound.sampled()));
+            }
             stack.resetTrace();
             SPANS.remove();
         }
+    }
+
+    /**
+     * Adds the current stack to the flamegraph.
+     *
+     * @param selfNs time not yet covered by a slow callee's own sample. A flamegraph adds a frame up
+     *               from the samples below it, so giving each enclosing call its whole duration
+     *               counted one slow leaf once per level.
+     */
+    private static void profile(long selfNs) {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        int own = 1; // Thread.getStackTrace itself
+        while (own < trace.length && SELF.equals(trace[own].getClassName())) {
+            own++;
+        }
+        profileSampler.recordStackTrace(Arrays.copyOfRange(trace, Math.min(own, trace.length), trace.length), selfNs);
     }
 
     private static void emitPending(SpanStack stack) {

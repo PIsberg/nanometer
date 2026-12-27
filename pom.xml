@@ -34,13 +34,14 @@
         <junit.version>5.10.2</junit.version>
         <jspecify.version>1.0.1</jspecify.version>
         <spotbugs.version>4.10.4</spotbugs.version>
-        <spotbugs.plugin.version>4.8.3.1</spotbugs.plugin.version>
         <pmd.plugin.version>3.28.0</pmd.plugin.version>
-        <pmd.version>7.0.0</pmd.version>
+        <pmd.version>7.30.0</pmd.version>
         <archunit.version>1.5.0</archunit.version>
         <jacoco.version>0.8.15</jacoco.version>
         <!-- surefire and failsafe share a codebase; keep them on one version -->
         <surefire.version>3.6.0</surefire.version>
+        <!-- Empty default for the late-bound @{argLine} below; JaCoCo's prepare-agent fills it in. -->
+        <argLine></argLine>
     </properties>
 
     <dependencyManagement>
@@ -191,6 +192,14 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>${surefire.version}</version>
                     <configuration>
+                        <!--
+                            Nanometer.install attaches an agent to the running JVM. Without the flag
+                            JDK 21+ prints its dynamic-loading warning from inside the
+                            InstrumentationImpl constructor; on Windows that print failed under
+                            surefire's captured System.err, the JVM aborted the attach, and
+                            nanometer-example went red. The Gradle build passes the same two flags.
+                        -->
+                        <argLine>@{argLine} -XX:+EnableDynamicAgentLoading -Djdk.attach.allowAttachSelf=true</argLine>
                         <systemPropertyVariables>
                             <license.mock.mode>true</license.mock.mode>
                         </systemPropertyVariables>
@@ -235,6 +244,17 @@
                         <printFailingErrors>true</printFailingErrors>
                         <linkXRef>false</linkXRef>
                     </configuration>
+                    <!--
+                        Without an execution the plugin was configured, documented as a gate and
+                        never run. PMD 7.0.0 could not even load the plugin's default ruleset.
+                    -->
+                    <executions>
+                        <execution>
+                            <goals>
+                                <goal>check</goal>
+                            </goals>
+                        </execution>
+                    </executions>
                     <dependencies>
                         <dependency>
                             <groupId>net.sourceforge.pmd</groupId>

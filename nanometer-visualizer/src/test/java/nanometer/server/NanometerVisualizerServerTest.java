@@ -1,5 +1,14 @@
 package nanometer.server;
 
+import java.util.List;
+import java.util.regex.Pattern;
+import java.util.regex.Matcher;
+import java.sql.DriverManager;
+import java.nio.file.Path;
+import org.junit.jupiter.api.io.TempDir;
+import nanometer.storage.MetricQueryService;
+import nanometer.storage.MetricDatabaseFlusher;
+import nanometer.buffer.MetricRingBuffer;
 import nanometer.anomaly.AnomalyDetector;
 import nanometer.graph.GraphMetricAggregator;
 import nanometer.model.RelationalMetricEvent;
@@ -283,5 +292,142 @@ public class NanometerVisualizerServerTest {
         // telemetry still presented a confident dashboard.
         assertTrue(res.body().contains("droppedEvents"), "body: " + res.body());
         assertTrue(res.body().contains("bufferDepth"), "body: " + res.body());
+    }
+
+    private HttpResponse<String> get(String path) throws Exception {
+        return client.send(HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + PORT + path))
+                .header("X-Nanometer-Token", server.getAuthToken())
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> post(String path, String body) throws Exception {
+        return client.send(HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + PORT + path))
+                .header("X-Nanometer-Token", server.getAuthToken())
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    public void everyQueryTheDashboardShipsRunsAgainstTheRealSchema(@TempDir Path dir) throws Exception {
+        String db = dir.resolve("metrics.db").toString();
+        MetricDatabaseFlusher flusher = new MetricDatabaseFlusher(
+                DriverManager.getConnection("jdbc:sqlite:" + db), new MetricRingBuffer(16), aggregator);
+        MetricQueryService queries = new MetricQueryService(MetricQueryService.openReadOnly(db));
+        server.stop();
+        server = new NanometerVisualizerServer(PORT, aggregator, flusher, queries, null, null, null);
+        server.start();
+        try {
+            // Any SELECT that reads a table, wherever on the page it is written down.
+            Matcher shipped = Pattern.compile("SELECT [^\"<]*? FROM [^\"<]*?;").matcher(get("/").body());
+            int found = 0;
+            while (shipped.find()) {
+                found++;
+                String answer = post("/api/sql", shipped.group()).body();
+                assertFalse(answer.contains("\"error\""), shipped.group() + " gave " + answer);
+            }
+            assertTrue(found >= 3, "found only " + found + " queries on the page");
+        } finally {
+            server.stop();
+            queries.close();
+            flusher.shutdown();
+        }
+    }
+
+    @Test
+    public void theDashboardLoadsNothingFromAnotherHost() throws Exception {
+        // An unpinned CDN script ran in a page that holds the token and an SQL endpoint, and
+        // without internet access the page died at the first chart with nothing below it working.
+        String page = get("/").body();
+        assertFalse(Pattern.compile("(src|href)\\s*=\\s*[\"']?(https?:)?//").matcher(page).find());
+    }
+
+    @Test
+    public void aControlValueThatMakesNoSenseIsRefusedAndChangesNothing() throws Exception {
+        String before = get("/api/control").body();
+
+        for (String body : new String[]{"rate=NaN", "rate=fast", "tail=maybe", "rate=0.5&tail=maybe", "rat=0.5"}) {
+            HttpResponse<String> res = post("/api/control", body);
+            assertEquals(400, res.statusCode(), body + " was answered with " + res.body());
+        }
+
+        assertEquals(before, get("/api/control").body());
+    }
+
+    @Test
+    public void anOversizedBodyIsRefused() throws Exception {
+        assertEquals(413, post("/api/control", "rate=" + "1".repeat(1_000_000)).statusCode());
+    }
+
+    @Test
+    public void onlyTheExactPathIsAnEndpoint() throws Exception {
+        // HttpServer contexts match by prefix.
+        assertEquals(404, get("/api/graphite").statusCode());
+    }
+
+    @Test
+    public void theTokenInThePageUrlIsNotLeakedOnward() throws Exception {
+        HttpResponse<String> page = get("/");
+        assertEquals("no-referrer", page.headers().firstValue("Referrer-Policy").orElse(""));
+        assertTrue(page.headers().firstValue("Content-Security-Policy").orElse("").contains("default-src 'none'"));
+    }
+
+    @Test
+    public void resetStartsANewRound() throws Exception {
+        aggregator.processEvent(new RelationalMetricEvent(
+                10, 0, 1, "OldRound", "call", 15_000_000L, "NONE", System.currentTimeMillis()));
+        assertTrue(get("/api/graph").body().contains("OldRound"));
+
+        assertEquals(200, post("/api/control", "reset=true").statusCode());
+
+        assertFalse(get("/api/graph").body().contains("OldRound"),
+                "the page alone was cleared, and the next poll a second later brought it all back");
+    }
+
+    @Test
+    public void thePackageFilterIsReplacedAsAWhole() throws Exception {
+        post("/api/control", "packages=com.a%2C%20com.b");
+        assertEquals(200, post("/api/control", "packages=com.b,com.c").statusCode());
+
+        String state = get("/api/control").body();
+        assertTrue(state.contains("com.b") && state.contains("com.c") && !state.contains("com.a"), state);
+
+        post("/api/control", "packages=");
+        assertTrue(get("/api/control").body().contains("\"packages\":[]"));
+    }
+
+    @Test
+    public void aPortThatIsTakenIsReportedAsNotRunning() {
+        NanometerVisualizerServer second = new NanometerVisualizerServer(PORT, aggregator, null);
+        second.start();
+        assertFalse(second.isRunning());
+
+        NanometerVisualizerServer anyPort = new NanometerVisualizerServer(0, aggregator, null);
+        anyPort.start();
+        try {
+            assertTrue(anyPort.isRunning());
+            assertNotEquals(0, anyPort.getPort());
+        } finally {
+            anyPort.stop();
+        }
+    }
+
+    @Test
+    public void theDashboardDoesNotKeepTheHostRunning() {
+        List<Thread> ours = Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> t.getName().startsWith("HTTP-Dispatcher") || t.getName().startsWith("nanometer-"))
+                .toList();
+        assertFalse(ours.isEmpty());
+        assertEquals(List.of(), ours.stream().filter(t -> !t.isDaemon()).toList(),
+                "a program whose main returns must still exit");
+    }
+
+    @Test
+    public void theUrlNamesTheAddressThatIsBound() throws Exception {
+        URI url = URI.create(server.getUrl());
+        assertEquals(InetAddress.getLoopbackAddress().getHostAddress(), url.getHost(),
+                "localhost may resolve to an address where somebody else is listening");
+        assertEquals(200, client.send(HttpRequest.newBuilder(url).GET().build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode());
     }
 }

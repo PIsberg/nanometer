@@ -40,4 +40,27 @@ public class AdaptiveSamplerTest {
         assertTrue(json.contains("sampleRate"));
         assertTrue(json.contains("tailSampling"));
     }
+
+    @Test
+    public void aRateThatIsNotANumberIsRefused() {
+        AdaptiveSampler sampler = new AdaptiveSampler();
+
+        // Every comparison with NaN is false, so it fell through each guard, dropped every trace,
+        // and made toJson() emit a bare NaN that no JSON parser accepts.
+        assertThrows(IllegalArgumentException.class, () -> sampler.setSampleRate(Double.NaN));
+        assertThrows(IllegalArgumentException.class, () -> sampler.setSlowTraceThresholdMs(Double.NaN));
+
+        assertEquals(1.0, sampler.getSampleRate());
+        assertTrue(sampler.shouldSample(1L, "NONE"));
+    }
+
+    @Test
+    public void aPackageFilterEndsAtThePackageName() {
+        assertTrue(AdaptiveSampler.isInPackage("com.example.order.Service", "com.example.order"));
+        assertTrue(AdaptiveSampler.isInPackage("com.example.order.api.Service", "com.example.order"));
+        assertTrue(AdaptiveSampler.isInPackage("com.example.Service", "com.example.Service"));
+        assertTrue(AdaptiveSampler.isInPackage("com.example.Service$Inner", "com.example.Service"));
+        assertFalse(AdaptiveSampler.isInPackage("com.example.orders.Service", "com.example.order"));
+        assertFalse(AdaptiveSampler.isInPackage("com.example.ServiceImpl", "com.example.Service"));
+    }
 }

@@ -11,8 +11,10 @@ application {
     )
 }
 
+val versions: Map<String, String> by rootProject.extra
+
 dependencies {
     api(project(":nanometer-api"))
 
-    testImplementation("se.deversity.async-test-lib:async-test-lib:1.14.0")
+    testImplementation("se.deversity.async-test-lib:async-test-lib:${versions.getValue("asynctest.version")}")
 }

@@ -1,12 +1,9 @@
 package nanometer.profiling;
 
-import org.jspecify.annotations.Nullable;
+import nanometer.json.Json;
 import se.deversity.vibetags.annotations.AIPublicAPI;
 import se.deversity.vibetags.annotations.AIThreadSafe;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -28,19 +25,24 @@ public class JfrProfileSampler {
 
         public String toJson() {
             StringBuilder sb = new StringBuilder();
-            sb.append("{\"name\":\"").append(escapeJson(name)).append("\",");
+            appendJson(sb);
+            return sb.toString();
+        }
+
+        private void appendJson(StringBuilder sb) {
+            sb.append("{\"name\":\"").append(Json.escape(name)).append("\",");
             sb.append("\"value\":").append(value.get());
             if (!children.isEmpty()) {
                 sb.append(",\"children\":[");
-                List<String> childJsons = new ArrayList<>();
+                String separator = "";
                 for (StackNode child : children.values()) {
-                    childJsons.add(child.toJson());
+                    sb.append(separator);
+                    child.appendJson(sb);
+                    separator = ",";
                 }
-                sb.append(String.join(",", childJsons));
                 sb.append("]");
             }
             sb.append("}");
-            return sb.toString();
         }
     }
 
@@ -76,10 +78,5 @@ public class JfrProfileSampler {
         root.children.clear();
         root.value.set(0);
         sampleCount.set(0);
-    }
-
-    private static String escapeJson(@Nullable String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

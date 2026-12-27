@@ -286,4 +286,13 @@ public class MetricRingBufferTest {
                 "accepted " + accepted.get() + " but drained " + drained.get());
         assertTrue(accepted.get() > 0, "the run proved nothing; nothing was accepted");
     }
+
+    @Test
+    public void aSizeTheSlotProtocolCannotRepresentIsRefused() {
+        // With one slot, "published at pos" and "free for pos + 1" are the same stamp, so the second
+        // offer silently overwrites the first instead of being shed.
+        assertThrows(IllegalArgumentException.class, () -> new MetricRingBuffer(1));
+        // Integer.MIN_VALUE has exactly one bit set, so a bit count alone lets it through.
+        assertThrows(IllegalArgumentException.class, () -> new MetricRingBuffer(Integer.MIN_VALUE));
+    }
 }

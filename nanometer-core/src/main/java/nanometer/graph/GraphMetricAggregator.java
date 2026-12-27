@@ -154,6 +154,12 @@ public class GraphMetricAggregator {
         }
     }
 
+    /** Forgets every node and edge, so the next profiling round starts from zero. */
+    public void clear() {
+        nodeMetrics.clear();
+        edgeMetrics.clear();
+    }
+
     public Map<NodeKey, NodeStats> getNodeMetrics() {
         return Collections.unmodifiableMap(nodeMetrics);
     }

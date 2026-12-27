@@ -7,6 +7,10 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+# Builds and tests run third-party code; none of it needs a token that can write.
+permissions:
+  contents: read
+
 jobs:
   build:
     name: ${{ matrix.build-tool }} / JDK ${{ matrix.java }} on ${{ matrix.os }}
