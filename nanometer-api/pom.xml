@@ -87,21 +87,16 @@
                             <createDependencyReducedPom>false</createDependencyReducedPom>
                             <!--
                                 Shade rewrites the bytecode inside META-INF/versions/N/ entries to
-                                the relocated package but cannot rewrite their entry paths, which
-                                leaves e.g. META-INF/versions/24/net/bytebuddy/.../AsmAttribute.class
+                                the relocated package but not their entry paths, which would leave
+                                e.g. META-INF/versions/24/net/bytebuddy/.../AsmAttribute.class
                                 declaring nanometer.shaded.bytebuddy...AsmAttribute. Loading such an
-                                entry raises NoClassDefFoundError "wrong name".
+                                entry raises NoClassDefFoundError "wrong name". The first relocation
+                                below moves the paths, and the manifest sets Multi-Release, because
+                                Byte Buddy ships its JDK ClassFile API bridge only there.
 
-                                This uber-JAR is deliberately not a multi-release JAR: its manifest
-                                carries no Multi-Release attribute, so the JVM already ignores every
-                                META-INF/versions/ entry. Dropping them from the relocated artifacts
-                                removes dead bytes rather than changing behaviour, and removes the
-                                trap that adding Multi-Release later would spring.
-
-                                The filter covers every artifact, not just the relocated ones:
-                                org.jspecify also contributes a META-INF/versions/9 module-info and
-                                OSGi metadata that an uber-JAR cannot use either. ShadedJarLayoutIT
-                                pins the invariant.
+                                What is dropped is what an uber-JAR cannot use from any artifact:
+                                module descriptors, wrong once packages of many modules are merged,
+                                and OSGi metadata. ShadedJarLayoutIT pins both.
                             -->
                             <filters>
                                 <filter>
@@ -146,8 +141,8 @@
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <manifestEntries>
-                                        <Premain-Class>nanometer.agent.NanometerAgent</Premain-Class>
-                                        <Agent-Class>nanometer.agent.NanometerAgent</Agent-Class>
+                                        <Premain-Class>nanometer.AgentLauncher</Premain-Class>
+                                        <Agent-Class>nanometer.AgentLauncher</Agent-Class>
                                         <Can-Redefine-Classes>true</Can-Redefine-Classes>
                                         <Can-Retransform-Classes>true</Can-Retransform-Classes>
                                         <Multi-Release>true</Multi-Release>

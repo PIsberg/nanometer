@@ -13,10 +13,11 @@ public class OrderApplication {
         // 1. Install Nanometer agent dynamically for com.example
         Nanometer.install("com.example");
 
-        // 2. Launch embedded visualizer dashboard on port 9090
-        Nanometer.startVisualizer(9090);
+        // 2. Launch embedded visualizer dashboard on port 9090, or the port given as an argument
+        Nanometer.startVisualizer(args.length > 0 ? Integer.parseInt(args[0]) : 9090);
 
-        System.out.println("⚡ [Nanometer] Embedded APM Dashboard live at http://localhost:9090");
+        // The link carries the access token; the bare address answers 401.
+        System.out.println("⚡ [Nanometer] Open the dashboard at " + Nanometer.getVisualizerUrl());
         System.out.println("⚡ Generating continuous synthetic traffic (Ctrl+C to stop)...");
 
         // 3. Initial burst of traffic
@@ -41,7 +42,7 @@ public class OrderApplication {
             System.out.println("⚡ OrderApplication stopped.");
         }));
 
-        // Block main thread to keep HTTP server active
+        // Block main thread: the dashboard alone does not keep a JVM running
         Thread.currentThread().join();
     }
 

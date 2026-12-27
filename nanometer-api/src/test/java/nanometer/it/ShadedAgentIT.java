@@ -3,12 +3,15 @@ package nanometer.it;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +40,11 @@ class ShadedAgentIT {
      * package on purpose, so the target's entry method is the outermost instrumented frame.
      */
     private static final String INSTRUMENTED_PACKAGE = "nanometer.it.subject";
+
+    private static final String NO_DASHBOARD = ",dashboard=false";
+
+    @TempDir
+    Path dir;
 
     private static Path shadedJar;
     private static Path itClasses;
@@ -103,7 +111,7 @@ class ShadedAgentIT {
     @Test
     @DisplayName("instruments a class defined by a child class loader")
     void instrumentsChildLoadedClasses() throws Exception {
-        List<String> output = runUnderAgent("nanometer.it.driver.ChildLoaderDriver",
+        List<String> output = runUnderAgent(NO_DASHBOARD, "nanometer.it.driver.ChildLoaderDriver",
                 itClasses.toAbsolutePath().toString());
         List<Map<String, String>> events = parseEvents(output);
 
@@ -117,6 +125,28 @@ class ShadedAgentIT {
                 "no span recorded for the child-loaded parent(). Events: " + events);
         assertTrue(events.stream().anyMatch(e -> "child".equals(e.get("method"))),
                 "no span recorded for the child-loaded child(). Events: " + events);
+    }
+
+    @Test
+    @DisplayName("stores the spans of an application that never mentions Nanometer")
+    void persistsWithoutAnyCodeInTheApplication() throws Exception {
+        // The dashboard is on, because its server thread is what used to keep a finished program
+        // running. The spans are written after main has returned, by the exit hook.
+        List<String> output = runUnderAgent(",port=0", "nanometer.it.driver.PlainDriver");
+
+        assertTrue(output.stream().anyMatch(line -> line.contains("Dashboard live at")),
+                "no dashboard was started. Output:\n" + String.join("\n", output));
+
+        List<String> stored = new ArrayList<>();
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + store());
+             Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery(
+                     "SELECT method_name FROM execution_metrics ORDER BY method_name")) {
+            while (rows.next()) {
+                stored.add(rows.getString(1));
+            }
+        }
+        assertEquals(List.of("child", "parent"), stored);
     }
 
     private static Map<String, String> single(List<Map<String, String>> events, String method) {
@@ -135,38 +165,39 @@ class ShadedAgentIT {
      * {@code -cp}: {@code -javaagent} appends it to the system class path itself, which is exactly
      * how a user would run it.
      */
-    private static List<String> runTargetUnderAgent() throws Exception {
-        return runUnderAgent("nanometer.it.driver.AgentDriver");
+    private List<String> runTargetUnderAgent() throws Exception {
+        return runUnderAgent(NO_DASHBOARD, "nanometer.it.driver.AgentDriver");
     }
 
-    private static List<String> runUnderAgent(String mainClass, String... args) throws Exception {
+    private List<String> runUnderAgent(String agentOptions, String mainClass, String... args) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         List<String> command = new ArrayList<>(List.of(
                 java,
-                "-javaagent:" + shadedJar.toAbsolutePath() + "=" + INSTRUMENTED_PACKAGE,
+                "-javaagent:" + shadedJar.toAbsolutePath() + "=" + INSTRUMENTED_PACKAGE + agentOptions,
+                "-Dnanometer.db.path=" + store(),
                 "-cp", itClasses.toAbsolutePath().toString(),
                 mainClass));
         command.addAll(List.of(args));
 
-        ProcessBuilder builder = new ProcessBuilder(command);
-        builder.redirectErrorStream(true);
-
-        Process process = builder.start();
-        List<String> lines = new ArrayList<>();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                lines.add(line);
-            }
+        // To a file, not a pipe: reading a pipe to its end would wait for a JVM that never exits.
+        Path log = dir.resolve("output.log");
+        Process process = new ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .redirectOutput(log.toFile())
+                .start();
+        boolean exited = process.waitFor(2, TimeUnit.MINUTES);
+        if (!exited) {
+            process.destroyForcibly().waitFor();
         }
-        if (!process.waitFor(2, TimeUnit.MINUTES)) {
-            process.destroyForcibly();
-            fail("forked JVM did not exit. Output:\n" + String.join("\n", lines));
-        }
+        List<String> lines = Files.readAllLines(log, StandardCharsets.UTF_8);
+        assertTrue(exited, "forked JVM did not exit. Output:\n" + String.join("\n", lines));
         assertEquals(0, process.exitValue(),
                 "forked JVM failed. Output:\n" + String.join("\n", lines));
         return lines;
+    }
+
+    private Path store() {
+        return dir.resolve("metrics.db").toAbsolutePath();
     }
 
     private static List<Map<String, String>> parseEvents(List<String> output) {

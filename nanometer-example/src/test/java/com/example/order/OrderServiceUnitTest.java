@@ -46,7 +46,7 @@ public class OrderServiceUnitTest {
     public void testOrderApplicationMainExecution() throws Exception {
         Thread thread = new Thread(() -> {
             try {
-                OrderApplication.main(new String[0]);
+                OrderApplication.main(new String[]{"0"}); // any free port
             } catch (Exception ignored) {
             }
         });

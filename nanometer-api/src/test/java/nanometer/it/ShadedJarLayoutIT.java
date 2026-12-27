@@ -31,10 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Pins the layout invariants of the shaded uber-JAR.
  *
  * <p>Shade rewrites the bytecode inside {@code META-INF/versions/N/} entries to the relocated
- * package but cannot rewrite their entry paths, producing entries whose declared class name
- * disagrees with their location. Those entries were harmless only because the manifest carries no
- * {@code Multi-Release} attribute, so the JVM ignored them. These tests keep that from silently
- * becoming a {@code NoClassDefFoundError} later.
+ * package but not their entry paths, producing entries whose declared class name disagrees with
+ * their location. The JAR is multi-release, so the JVM does read them, and loading one raises
+ * {@code NoClassDefFoundError}. A second relocation covers the paths; these tests pin it.
  */
 @DisplayName("Shaded JAR layout")
 class ShadedJarLayoutIT {
@@ -234,8 +233,8 @@ class ShadedJarLayoutIT {
     void declaresAgentManifestEntries() throws IOException {
         try (JarFile jar = new JarFile(shadedJar.toFile())) {
             Attributes attributes = jar.getManifest().getMainAttributes();
-            assertEquals("nanometer.agent.NanometerAgent", attributes.getValue("Premain-Class"));
-            assertEquals("nanometer.agent.NanometerAgent", attributes.getValue("Agent-Class"));
+            assertEquals("nanometer.AgentLauncher", attributes.getValue("Premain-Class"));
+            assertEquals("nanometer.AgentLauncher", attributes.getValue("Agent-Class"));
             assertEquals("true", attributes.getValue("Can-Retransform-Classes"));
             assertEquals("true", attributes.getValue("Can-Redefine-Classes"));
         }
