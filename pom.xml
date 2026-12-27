@@ -34,9 +34,8 @@
         <junit.version>5.10.2</junit.version>
         <jspecify.version>1.0.1</jspecify.version>
         <spotbugs.version>4.10.4</spotbugs.version>
-        <spotbugs.plugin.version>4.8.3.1</spotbugs.plugin.version>
         <pmd.plugin.version>3.28.0</pmd.plugin.version>
-        <pmd.version>7.0.0</pmd.version>
+        <pmd.version>7.30.0</pmd.version>
         <archunit.version>1.5.0</archunit.version>
         <jacoco.version>0.8.15</jacoco.version>
         <!-- surefire and failsafe share a codebase; keep them on one version -->
@@ -245,6 +244,17 @@
                         <printFailingErrors>true</printFailingErrors>
                         <linkXRef>false</linkXRef>
                     </configuration>
+                    <!--
+                        Without an execution the plugin was configured, documented as a gate and
+                        never run. PMD 7.0.0 could not even load the plugin's default ruleset.
+                    -->
+                    <executions>
+                        <execution>
+                            <goals>
+                                <goal>check</goal>
+                            </goals>
+                        </execution>
+                    </executions>
                     <dependencies>
                         <dependency>
                             <groupId>net.sourceforge.pmd</groupId>
