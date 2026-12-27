@@ -22,11 +22,11 @@ graph TD
 
 ### Maven Commands
 * **Full Reactor Build & Test**: `mvn clean test`
-* **Static Analysis**: `mvn compile pmd:check`
+* **Everything CI runs**: `mvn clean verify`, which adds PMD and the integration tests against the shaded JAR
 * **Package Shaded Distribution**: `mvn clean package`
 
 ### Gradle Commands
-* **Full Multi-Project Test**: `gradle test`
+* **Full Multi-Project Test**: `gradle test`. Dependency versions come from the properties in `pom.xml`; there is no second copy to update
 * **Run Example Application**: `gradle :nanometer-example:run`
 
 ---
@@ -38,9 +38,8 @@ graph TD
    - Enforces package acyclicity across all components.
    - Guarantees `nanometer-buffer` is decoupled from storage and server tiers.
 
-2. **PMD & SpotBugs**:
-   - Cleaned of unused imports, redundant parentheses, and unsafe concurrent mutations.
-   - Configured with modern ASM 9.7 for compatibility with JDK 21, 25, and 26.
+2. **PMD**:
+   - `pmd:check` is bound to `verify` with the plugin's default rules, and a violation fails the build.
 
 3. **JSpecify Null Safety**:
    - Root packages marked with `@NullMarked`.
@@ -68,4 +67,4 @@ The CI workflow in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) val
 
 | OS | JDK Versions | Build Tools | Targets |
 |---|---|---|---|
-| `ubuntu-latest` | `21`, `25`, `26-ea` | `maven`, `gradle` | All 8 subprojects, unit, async, e2e, archunit, and example tests |
+| `ubuntu-latest` | `21`, `25`, `26` | `maven`, `gradle` | All 8 subprojects, unit, async, e2e, archunit, and example tests |
