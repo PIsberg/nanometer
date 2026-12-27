@@ -5,7 +5,7 @@ import nanometer.model.RelationalMetricEvent;
 import se.deversity.vibetags.annotations.AIObservability;
 import se.deversity.vibetags.annotations.AIPublicAPI;
 
-import java.util.ArrayList;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -26,10 +26,17 @@ import java.util.concurrent.atomic.LongAdder;
 @AIObservability(metrics = {"exportedBatchCount", "droppedBatchCount", "failedBatchCount"})
 public final class OtlpSink implements AutoCloseable {
 
+    /** How long {@link #close} waits for accepted batches. A host has to be able to exit. */
+    private static final Duration CLOSE_GRACE = Duration.ofSeconds(2);
+
+    /** Wakes the worker without being exported. */
+    private static final List<RelationalMetricEvent> WAKE_UP = List.of();
+
     private final String endpointUrl;
     private final String serviceName;
     private final ArrayBlockingQueue<List<RelationalMetricEvent>> queue;
     private final ExecutorService worker;
+    private final Duration closeGrace;
     private final LongAdder exported = new LongAdder();
     private final LongAdder dropped = new LongAdder();
     private final LongAdder failed = new LongAdder();
@@ -41,6 +48,11 @@ public final class OtlpSink implements AutoCloseable {
     }
 
     public OtlpSink(String endpointUrl, String serviceName, int queueCapacity) {
+        this(endpointUrl, serviceName, queueCapacity, CLOSE_GRACE);
+    }
+
+    OtlpSink(String endpointUrl, String serviceName, int queueCapacity, Duration closeGrace) {
+        this.closeGrace = closeGrace;
         this.endpointUrl = endpointUrl;
         this.serviceName = serviceName;
         this.queue = new ArrayBlockingQueue<>(queueCapacity);
@@ -57,28 +69,21 @@ public final class OtlpSink implements AutoCloseable {
         if (batch.isEmpty()) {
             return;
         }
-        if (!queue.offer(List.copyOf(batch))) {
+        if (!running || !queue.offer(List.copyOf(batch))) {
             dropped.increment();
         }
     }
 
     private void drainForever() {
-        List<List<RelationalMetricEvent>> pending = new ArrayList<>();
-        while (running) {
+        while (running || !queue.isEmpty()) {
             try {
-                List<RelationalMetricEvent> head = queue.poll(500, TimeUnit.MILLISECONDS);
-                if (head == null) {
+                // One request per accepted batch. Merging the whole queue could build a body of tens
+                // of megabytes, past the limit a collector accepts, and lose all of it at once.
+                List<RelationalMetricEvent> batch = queue.poll(500, TimeUnit.MILLISECONDS);
+                if (batch == null || batch.isEmpty()) {
                     continue;
                 }
-                pending.clear();
-                pending.add(head);
-                queue.drainTo(pending);
-
-                List<RelationalMetricEvent> combined = new ArrayList<>();
-                for (List<RelationalMetricEvent> chunk : pending) {
-                    combined.addAll(chunk);
-                }
-                if (OtlpJsonExporter.sendToOtlpEndpoint(endpointUrl, serviceName, combined)) {
+                if (OtlpJsonExporter.sendToOtlpEndpoint(endpointUrl, serviceName, batch)) {
                     exported.increment();
                 } else {
                     failed.increment();
@@ -106,9 +111,23 @@ public final class OtlpSink implements AutoCloseable {
         return failed.sum();
     }
 
+    /**
+     * Stops accepting batches and gives those already accepted a bounded time to go out. The last
+     * flush before shutdown lands here moments before this call, so dropping the queue would lose
+     * the end of every run.
+     */
     @Override
     public void close() {
         running = false;
-        worker.shutdownNow();
+        queue.offer(WAKE_UP);
+        worker.shutdown();
+        try {
+            if (!worker.awaitTermination(closeGrace.toMillis(), TimeUnit.MILLISECONDS)) {
+                worker.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            worker.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 }

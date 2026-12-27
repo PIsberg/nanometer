@@ -1,5 +1,6 @@
 package nanometer.storage;
 
+import nanometer.json.Json;
 import org.jspecify.annotations.Nullable;
 import se.deversity.vibetags.annotations.AIObservability;
 import se.deversity.vibetags.annotations.AIPublicAPI;
@@ -15,6 +16,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Embedded SQLite analytics and query service executing safe read-only SQL queries on metrics.db.
@@ -33,24 +39,38 @@ public class MetricQueryService {
         public String toJson() {
             StringBuilder sb = new StringBuilder();
             sb.append("{");
-            sb.append("\"columns\":[").append(String.join(",", columns.stream().map(c -> "\"" + escapeJson(c) + "\"").toList())).append("],");
+            sb.append("\"columns\":[").append(String.join(",", columns.stream().map(c -> "\"" + Json.escape(c) + "\"").toList())).append("],");
             sb.append("\"rows\":[");
             List<String> rowStrings = new ArrayList<>();
             for (List<String> row : rows) {
-                rowStrings.add("[" + String.join(",", row.stream().map(v -> "\"" + escapeJson(v) + "\"").toList()) + "]");
+                rowStrings.add("[" + String.join(",", row.stream().map(v -> "\"" + Json.escape(v) + "\"").toList()) + "]");
             }
             sb.append(String.join(",", rowStrings));
             sb.append("],");
             sb.append("\"executionTimeMs\":").append(executionTimeMs);
             if (error != null) {
-                sb.append(",\"error\":\"").append(escapeJson(error)).append("\"");
+                sb.append(",\"error\":\"").append(Json.escape(error)).append("\"");
             }
             sb.append("}");
             return sb.toString();
         }
     }
 
+    /** Longest a query may run. The dashboard has four request threads for everything it serves. */
+    private static final int QUERY_TIMEOUT_SECONDS = 5;
+
     private final Connection connection;
+
+    /**
+     * Interrupts a query that overruns. sqlite-jdbc applies {@link Statement#setQueryTimeout} to
+     * waiting for a lock only, so a query that is busy rather than blocked needs somebody else to
+     * stop it. The thread starts with the first query.
+     */
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "nanometer-query-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
 
     /**
      * @param connection a read-only connection. The caller is responsible for opening it read-only;
@@ -69,7 +89,9 @@ public class MetricQueryService {
      * distinct connections.
      */
     public static Connection openReadOnly(String databasePath) throws SQLException {
-        return DriverManager.getConnection("jdbc:sqlite:file:" + databasePath + "?mode=ro", readOnlyProperties());
+        // A plain path, not a file: URI. In a URI "#" and "%" are syntax, so a directory whose name
+        // contained either opened the wrong file or none.
+        return DriverManager.getConnection("jdbc:sqlite:" + databasePath, readOnlyProperties());
     }
 
     private static Properties readOnlyProperties() {
@@ -78,7 +100,12 @@ public class MetricQueryService {
         return props;
     }
 
-    public QueryResult executeQuery(String sql) {
+    /**
+     * Runs one read query, returning at most 200 rows and giving up after
+     * {@value #QUERY_TIMEOUT_SECONDS} seconds. One at a time: the dashboard serves requests on
+     * several threads and a JDBC connection is not safe for concurrent use.
+     */
+    public synchronized QueryResult executeQuery(String sql) {
         String trimmed = sql.trim();
         String upper = trimmed.toUpperCase(Locale.ROOT);
 
@@ -95,10 +122,11 @@ public class MetricQueryService {
         List<String> columns = new ArrayList<>();
         List<List<String>> rows = new ArrayList<>();
 
-        try (Statement stmt = connection.createStatement()) {
+        AtomicBoolean overran = new AtomicBoolean();
+        try (Statement stmt = connection.createStatement();
+             Overrun ignored = stopAfterTimeout(stmt, overran)) {
             stmt.setMaxRows(200);
-            // Bounds a pathological aggregation over a table that spans the whole retention window.
-            stmt.setQueryTimeout(5);
+            stmt.setQueryTimeout(QUERY_TIMEOUT_SECONDS); // bounds waiting for a lock
             try (ResultSet rs = stmt.executeQuery(trimmed)) {
                 ResultSetMetaData meta = rs.getMetaData();
                 int colCount = meta.getColumnCount();
@@ -119,8 +147,28 @@ public class MetricQueryService {
             return new QueryResult(columns, rows, duration, null);
         } catch (Exception e) {
             long duration = System.currentTimeMillis() - start;
-            return new QueryResult(List.of(), List.of(), duration, e.getMessage());
+            return new QueryResult(List.of(), List.of(), duration, overran.get()
+                    ? "Query stopped after " + QUERY_TIMEOUT_SECONDS + " s; narrow it, for example by start_timestamp"
+                    : e.getMessage());
         }
+    }
+
+    /** Closing it calls the timeout off. */
+    private interface Overrun extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    private Overrun stopAfterTimeout(Statement stmt, AtomicBoolean overran) {
+        ScheduledFuture<?> pending = watchdog.schedule(() -> {
+            overran.set(true);
+            try {
+                stmt.cancel();
+            } catch (SQLException ignored) {
+                // The statement finished in the meantime.
+            }
+        }, QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        return () -> pending.cancel(false);
     }
 
     public static String getTopSlowestQuery() {
@@ -137,6 +185,7 @@ public class MetricQueryService {
 
     /** Closes the read-only connection this service owns. */
     public void close() {
+        watchdog.shutdownNow();
         try {
             if (!connection.isClosed()) {
                 connection.close();
@@ -144,10 +193,5 @@ public class MetricQueryService {
         } catch (SQLException ignored) {
             // Nothing useful to do while shutting down.
         }
-    }
-
-    private static String escapeJson(@Nullable String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

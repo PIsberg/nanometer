@@ -1,5 +1,6 @@
 package nanometer.storage;
 
+import org.junit.jupiter.api.io.TempDir;
 import nanometer.buffer.MetricRingBuffer;
 import nanometer.graph.GraphMetricAggregator;
 import nanometer.model.RelationalMetricEvent;
@@ -128,5 +129,43 @@ public class MetricQueryServiceTest {
         MetricQueryService.QueryResult res = queryService.executeQuery(MetricQueryService.getTopSlowestQuery());
         assertNotNull(res);
         assertNull(res.error());
+    }
+
+    @Test
+    public void aRunawayQueryIsInterrupted() {
+        // JDBC's query timeout does not cover this: in sqlite-jdbc it only sets how long to wait
+        // for a lock, so a query that is busy rather than blocked ran for as long as it liked.
+        long start = System.nanoTime();
+        MetricQueryService.QueryResult res = queryService.executeQuery(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 200000000) "
+                        + "SELECT count(*) FROM c");
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+        assertNotNull(res.error(), "finished after " + elapsedMs + " ms instead of being stopped");
+        assertTrue(elapsedMs < 9_000, "took " + elapsedMs + " ms");
+
+        // The connection must survive being interrupted.
+        assertNull(queryService.executeQuery("SELECT 1").error());
+    }
+
+    @Test
+    public void controlCharactersInAValueStillProduceValidJson() {
+        String json = queryService.executeQuery(
+                "SELECT 'a' || char(9) || 'b' || char(10) || 'c' || char(1) AS v").toJson();
+
+        assertTrue(json.contains("a\\tb\\nc\\u0001"), json);
+        assertTrue(json.chars().allMatch(c -> c >= 0x20), "raw control characters are invalid in JSON");
+    }
+
+    @Test
+    public void aReadOnlyConnectionOpensInADirectoryWithUriCharacters(@TempDir Path dir) throws Exception {
+        Path db = Files.createDirectory(dir.resolve("100%25 #1 data")).resolve("metrics.db");
+        new MetricDatabaseFlusher(DriverManager.getConnection("jdbc:sqlite:" + db),
+                new MetricRingBuffer(16), new GraphMetricAggregator()).shutdown();
+
+        try (Connection readOnly = MetricQueryService.openReadOnly(db.toString())) {
+            assertNull(new MetricQueryService(readOnly)
+                    .executeQuery("SELECT count(*) FROM execution_metrics").error());
+        }
     }
 }

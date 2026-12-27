@@ -36,6 +36,15 @@ public class MetricDatabaseFlusher {
     /** How long rows are kept before the retention job removes them. */
     public static final Duration DEFAULT_RETENTION = Duration.ofHours(6);
 
+    /**
+     * Rows kept whatever their age. Retention alone bounds time, not size: at ten thousand spans a
+     * second its six hours are 216 million rows on the host application's disk.
+     */
+    static final long MAX_ROWS = Long.getLong("nanometer.db.maxRows", 1_000_000L);
+
+    /** Rows per transaction. A flush runs as many of these as it takes to empty the buffer. */
+    private static final int BATCH_SIZE = 2_000;
+
     /** How many recently flushed events stay available for on-demand OTLP serialisation. */
     private static final int RECENT_EVENT_CAPACITY = 500;
 
@@ -68,6 +77,7 @@ public class MetricDatabaseFlusher {
     /**
      * @param anomalyDetector fed every drained event, or {@code null} to skip detection
      * @param otlpSink        fed every drained event, or {@code null} for no export
+     * @throws IllegalStateException if the metrics table cannot be created
      */
     public MetricDatabaseFlusher(Connection connection,
                                  MetricRingBuffer ringBuffer,
@@ -81,13 +91,12 @@ public class MetricDatabaseFlusher {
         this.retention = retention;
         this.anomalyDetector = anomalyDetector;
         this.otlpSink = otlpSink;
+        initSchema();
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "nanometer-db-flusher");
             t.setDaemon(true);
             return t;
         });
-
-        initSchema();
         startWorker();
     }
 
@@ -126,7 +135,7 @@ public class MetricDatabaseFlusher {
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_exec_method ON execution_metrics(class_name, method_name);");
             stmt.execute("PRAGMA user_version=" + SCHEMA_VERSION + ";");
         } catch (SQLException e) {
-            System.err.println("[Nanometer] Schema init error: " + e.getMessage());
+            throw new IllegalStateException("cannot create the metrics table: " + e.getMessage(), e);
         }
     }
 
@@ -146,41 +155,101 @@ public class MetricDatabaseFlusher {
         try (PreparedStatement stmt = connection.prepareStatement(
                 "DELETE FROM execution_metrics WHERE start_timestamp < ?")) {
             stmt.setLong(1, cutoff);
-            int deleted = stmt.executeUpdate();
-            if (deleted > 0 && !connection.getAutoCommit()) {
-                connection.commit();
-            }
+            stmt.executeUpdate();
+            commitIfNeeded();
         } catch (SQLException e) {
+            rollbackQuietly();
             System.err.println("[Nanometer] Retention prune error: " + e.getMessage());
         }
     }
 
-    private void startWorker() {
-        scheduler.scheduleAtFixedRate(this::flushBatch, 500, 500, TimeUnit.MILLISECONDS);
-        scheduler.scheduleAtFixedRate(this::pruneExpiredRows, 1, 1, TimeUnit.MINUTES);
+    /** Deletes the oldest rows beyond {@code maxRows}. Row ids are assigned in insertion order. */
+    synchronized void pruneExcessRows(long maxRows) {
+        try (PreparedStatement stmt = connection.prepareStatement(
+                "DELETE FROM execution_metrics WHERE rowid <= (SELECT max(rowid) FROM execution_metrics) - ?")) {
+            stmt.setLong(1, maxRows);
+            stmt.executeUpdate();
+            commitIfNeeded();
+        } catch (SQLException e) {
+            rollbackQuietly();
+            System.err.println("[Nanometer] Row limit prune error: " + e.getMessage());
+        }
     }
 
-    public synchronized void flushBatch() {
-        List<RelationalMetricEvent> batch = new ArrayList<>();
-        ringBuffer.drainTo(batch, 2000);
-
-        if (batch.isEmpty()) {
-            return;
+    /**
+     * Ends the transaction even when nothing changed: a DELETE takes the write lock before it knows
+     * whether any row matches, and without a commit it kept that lock until the next flush.
+     */
+    private void commitIfNeeded() throws SQLException {
+        if (!connection.getAutoCommit()) {
+            connection.commit();
         }
+    }
 
-        // Process in-memory graph, and feed the consumers that were previously never called.
-        for (RelationalMetricEvent event : batch) {
-            aggregator.processEvent(event);
-            if (anomalyDetector != null) {
-                anomalyDetector.evaluate(event);
+    private void rollbackQuietly() {
+        try {
+            if (!connection.getAutoCommit()) {
+                connection.rollback();
             }
-            rememberRecent(event);
+        } catch (SQLException ignored) {
+            // The failure that led here has been reported already.
         }
-        if (otlpSink != null) {
-            otlpSink.accept(batch);
-        }
+    }
 
-        // Write batch to SQLite
+    private void startWorker() {
+        scheduler.scheduleAtFixedRate(() -> guarded("flush", this::flushBatch), 500, 500, TimeUnit.MILLISECONDS);
+        scheduler.scheduleAtFixedRate(() -> guarded("prune", () -> {
+            pruneExpiredRows();
+            pruneExcessRows(MAX_ROWS);
+        }), 1, 1, TimeUnit.MINUTES);
+    }
+
+    /**
+     * Runs one step so that its failure costs only that step. An exception that escapes a scheduled
+     * task cancels the schedule silently, and one consumer's bug would stop all persistence.
+     */
+    private static void guarded(String step, Runnable work) {
+        try {
+            work.run();
+        } catch (RuntimeException e) {
+            System.err.println("[Nanometer] " + step + " failed: " + e);
+        }
+    }
+
+    /**
+     * Moves everything waiting in the ring buffer to the aggregator, the consumers and SQLite.
+     *
+     * <p>What counts as waiting is fixed on entry. The dashboard calls this from a request thread,
+     * which must not be held for as long as the application keeps producing.
+     */
+    public synchronized void flushBatch() {
+        int waiting = ringBuffer.size();
+        while (waiting > 0) {
+            List<RelationalMetricEvent> batch = new ArrayList<>(Math.min(waiting, BATCH_SIZE));
+            int drained = ringBuffer.drainTo(batch, Math.min(waiting, BATCH_SIZE));
+            if (drained == 0) {
+                return;
+            }
+            feedConsumers(batch);
+            persist(batch);
+            waiting -= drained;
+        }
+    }
+
+    private void feedConsumers(List<RelationalMetricEvent> batch) {
+        guarded("graph aggregation", () -> batch.forEach(aggregator::processEvent));
+        batch.forEach(this::rememberRecent);
+        AnomalyDetector detector = anomalyDetector;
+        if (detector != null) {
+            guarded("anomaly detection", () -> batch.forEach(detector::evaluate));
+        }
+        OtlpSink sink = otlpSink;
+        if (sink != null) {
+            guarded("OTLP hand-off", () -> sink.accept(batch));
+        }
+    }
+
+    private void persist(List<RelationalMetricEvent> batch) {
         try {
             connection.setAutoCommit(false);
             try (PreparedStatement stmt = connection.prepareStatement("""
@@ -203,11 +272,7 @@ public class MetricDatabaseFlusher {
             }
             connection.commit();
         } catch (SQLException e) {
-            try {
-                connection.rollback();
-            } catch (SQLException ignored) {
-                // Rollback exception suppressed
-            }
+            rollbackQuietly();
             System.err.println("[Nanometer] DB flush error: " + e.getMessage());
         }
     }
